@@ -1,0 +1,62 @@
+# Video files (never commit footage)
+*.mp4
+*.MP4
+*.mov
+*.MOV
+*.mkv
+*.m4v
+*.avi
+*.mts
+*.MTS
+*.m2ts
+*.mxf
+*.MXF
+*.wmv
+*.webm
+*.3gp
+*.hevc
+*.h264
+*.h265
+*.partial.*
+
+# Output folders
+Compressed/
+output/
+out/
+vidpack_out/
+
+# Tuning tool samples and results
+tools/tuning/samples/
+tools/tuning/results/
+
+# Logs and manifests produced by runs
+*.log
+log_*.txt
+logs/
+
+# Bundled third-party executables
+ffmpeg.exe
+ffprobe.exe
+ffplay.exe
+exiftool.exe
+exiftool(-k).exe
+exiftool_files/
+tools/bin/
+tools/ffmpeg/
+tools/exiftool/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# OS / editor
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
