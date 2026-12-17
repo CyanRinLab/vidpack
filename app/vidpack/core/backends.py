@@ -103,3 +103,82 @@ def select_backend(mode: str, codec: str, tools: Tools, presets: Dict, warn=None
     if err:
         raise RuntimeError(err)
     return CPU_BACKEND, f"{codec}-cpu"
+
+
+# ---------------------------------------------------------------------- adaptive quantisation (AQ)
+# GPU: "off / on"  -> NVENC -spatial-aq 1 -temporal-aq 1
+# CPU: "default / strong" -> x265 and SVT-AV1 already use AQ by default (aq-mode=2);
+#      strong = x265 aq-mode=3 (extra bias for dark scenes), SVT-AV1 enable-variance-boost=1
+NVENC_AQ = ["-spatial-aq", "1", "-temporal-aq", "1"]
+CPU_AQ = {"libx265": ("-x265-params", "aq-mode=3"), "libsvtav1": ("-svtav1-params", "enable-variance-boost=1")}
+_aq_cache: Dict[Tuple[str, str, str], Tuple[List[str], str]] = {}
+
+
+def _encoder_of(args: List[str]) -> str:
+    return args[args.index("-c:v") + 1] if "-c:v" in args else ""
+
+
+def _append_param(args: List[str], flag: str, extra: str) -> List[str]:
+    out = list(args)
+    if flag in out:
+        i = out.index(flag) + 1
+        out[i] = f"{out[i]}:{extra}" if out[i] else extra
+    else:
+        out += [flag, extra]
+    return out
+
+
+def _param_rejected(tools: Tools, args: List[str]) -> Optional[str]:
+    """Run a tiny encode with `args`; x265 / SVT-AV1 only *warn* about unknown keys, so read stderr."""
+    cmd = [tools.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "warning",
+           "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=0.5", *args, "-f", "null", "-"]
+    try:
+        r = run(cmd, timeout=120)
+    except Exception as e:
+        return str(e)
+    if r.returncode != 0:
+        return (r.stderr or "").strip().splitlines()[-1] if (r.stderr or "").strip() else f"exit {r.returncode}"
+    for line in (r.stderr or "").splitlines():
+        if re.search(r"Error parsing option|Unknown option|invalid option", line, re.I):
+            return re.sub(r"^(\[[^\]]*\]\s*)+", "", line).strip()
+    return None
+
+
+def apply_aq(tools: Tools, args: List[str]) -> Tuple[List[str], str]:
+    """Encoder args with AQ on / strong, checked on this machine once.
+    Returns (args, warning): warning is "" when everything requested is in effect."""
+    enc = _encoder_of(args)
+    key = (tools.ffmpeg, enc, " ".join(args))
+    if key in _aq_cache:
+        return _aq_cache[key]
+    probe_args = [str(a).format(q=30, gop=60) for a in args]
+    if enc.endswith("_nvenc"):
+        res = (list(args) + NVENC_AQ, "")
+        err = test_encode(tools, enc, _strip_codec(probe_args) + NVENC_AQ)
+        if err:
+            err2 = test_encode(tools, enc, _strip_codec(probe_args) + NVENC_AQ[:2])
+            res = (list(args) + NVENC_AQ[:2], f"显卡不支持 temporal AQ，只开 spatial AQ（{err}）") if not err2 \
+                else (list(args), f"显卡不支持 AQ，已去掉（{err}）")
+    elif enc in CPU_AQ:
+        flag, extra = CPU_AQ[enc]
+        new = _append_param(args, flag, extra)
+        err = _param_rejected(tools, _append_param(probe_args, flag, extra))
+        res = (new, "") if not err else (list(args), f"这个 FFmpeg 的 {enc} 不支持 {extra}，已去掉（{err}）")
+    else:
+        res = (list(args), f"{enc or '这个编码器'} 没有可用的 AQ 设置")
+    _aq_cache[key] = res
+    return res
+
+
+def _strip_codec(args: List[str]) -> List[str]:
+    """Drop '-c:v X' (test_encode adds it) and the 4:2:0 pix_fmt (test_encode sets p010le)."""
+    out, skip = [], 0
+    for i, a in enumerate(args):
+        if skip:
+            skip -= 1
+            continue
+        if a in ("-c:v", "-pix_fmt"):
+            skip = 1
+            continue
+        out.append(a)
+    return out
