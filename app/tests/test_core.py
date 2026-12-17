@@ -185,6 +185,144 @@ class TestMenu(unittest.TestCase):
             self.assertEqual(load_settings(shared)["menu"]["codec"], "av1")
 
 
+class TestAutoCQ(unittest.TestCase):
+    """Search, sampling and learning logic with simulated VMAF curves (no FFmpeg needed)."""
+
+    @staticmethod
+    def curve(slope=0.8, gap=4.0, top=100.0):
+        from vidpack.core.quality import Trial
+        calls = []
+
+        def measure(q):
+            calls.append(q)
+            mean = top - (q - 20) * slope
+            return Trial(q, mean, mean - gap, size=1000 * (60 - q))
+        return measure, calls
+
+    def test_finds_largest_passing_q_within_four_trials(self):
+        from vidpack.core.quality import interp_search
+        measure, calls = self.curve()          # mean >= 95 (and low = mean - 4 >= 90)  <=>  q <= 26.25
+        r = interp_search(measure, 24, 36, 29, 3, 95, 90, max_trials=4)
+        self.assertTrue(r.reached)
+        self.assertEqual(r.q, 26)
+        self.assertLessEqual(len(calls), 4)
+        self.assertEqual(calls, [29, 26, 27])  # start, one step down, interpolated; only a measured value is returned
+        self.assertEqual([t.q for t in r.trials], calls)
+
+    def test_none_passes_uses_range_minimum_and_keeps_best_trial(self):
+        from vidpack.core.quality import interp_search
+        measure, calls = self.curve(top=90)
+        r = interp_search(measure, 24, 36, 29, 3, 95, 90)
+        self.assertFalse(r.reached)
+        self.assertEqual(r.q, 24)
+        self.assertEqual(r.best_trial.q, min(calls))
+        self.assertLessEqual(len(calls), 4)
+
+    def test_everything_passes_goes_to_top_of_range(self):
+        from vidpack.core.quality import interp_search
+        measure, calls = self.curve(slope=0.1)
+        r = interp_search(measure, 24, 36, 29, 3, 95, 90)
+        self.assertEqual((r.q, r.reached), (36, True))
+        self.assertLessEqual(len(calls), 4)
+
+    def test_segments_spread_out_and_include_the_busiest(self):
+        from vidpack.core.quality import pick_segments, segment_count
+        windows = [(float(s), 100 + (5000 if s == 77 else 0) + s % 7) for s in range(0, 157)]
+        starts = pick_segments(windows, 160.0, segment_count(160.0), 4)
+        self.assertEqual(len(starts), 3)
+        self.assertIn(77.0, starts)
+        self.assertTrue(starts[0] < 53.4 <= starts[1] < 106.7 <= starts[2])
+        self.assertEqual((segment_count(200), segment_count(600), segment_count(3600)), (3, 4, 5))
+
+    def test_classes_and_iso(self):
+        from vidpack.core.history import class_key, iso_band, read_iso, res_class
+        self.assertEqual(read_iso({"ExifIFD:ISO": 0, "Canon:AutoISO": 100}), None)   # Canon video, auto ISO
+        self.assertEqual(read_iso({"ExifIFD:ISO": 1250}), 1250)
+        self.assertEqual([iso_band(x) for x in (None, 400, 401, 1600, 3200)],
+                         ["ISO未知", "≤400", "400~1600", "400~1600", ">1600"])
+        self.assertEqual((res_class(3840, 2160), res_class(1080, 1920), res_class(2688, 1512)),
+                         ("2160p+", "1080p", "1440p"))
+        self.assertEqual(class_key("FUJIFILM X-T5", 1250, 3840, 2160, 59.94, "SDR", "422"),
+                         "FUJIFILM X-T5 | 400~1600 | 2160p+ | 60fps | SDR | 422")
+
+    def test_history_records_and_learning(self):
+        import csv as _csv
+        from vidpack.core.history import MIN_CLASS_SAMPLES, History
+        with tempfile.TemporaryDirectory() as d:
+            h = History(Path(d) / "logs")
+            ck = "CAM | ISO未知 | 2160p+ | 60fps | SDR | 420"
+            for i in range(MIN_CLASS_SAMPLES - 1):
+                h.add({"source": f"a{i}.mp4", "class_key": ck, "preset": "hevc-gpu", "aq": 0, "final_q": 30 + i % 2,
+                       "q_source": "auto", "status": "成功", "ratio": 0.3},
+                      [{"q": 29, "vmaf_mean": 96.0, "vmaf_low": 91.0, "sample_bytes": 2**20}])
+            h.add({"source": "short.mp4", "class_key": ck, "preset": "hevc-gpu", "aq": 0, "final_q": 29,
+                   "q_source": "short", "status": "成功", "ratio": 0.4})
+            h.add({"source": "t.mp4", "class_key": ck, "preset": "hevc-gpu", "aq": 0, "final_q": 20,
+                   "q_source": "auto", "status": "成功", "test_seconds": 20})            # test runs never count
+            self.assertIsNone(h.start_point(ck, "hevc-gpu", False))                  # 4 searched: not yet
+            h.add({"source": "a9.mp4", "class_key": ck, "preset": "hevc-gpu", "aq": 0, "final_q": 31,
+                   "q_source": "auto", "status": "成功", "ratio": 0.2})
+            st = h.start_point(ck, "hevc-gpu", False)
+            self.assertEqual((st.files, st.searched), (6, 5))
+            self.assertAlmostEqual(st.mean_q, (30 + 31 + 30 + 31 + 31) / 5)
+            self.assertIsNone(h.start_point(ck, "hevc-gpu", True))                   # AQ on is another class
+            self.assertIsNone(h.start_point(ck, "av1-gpu", False))
+            with open(h.csv_path, encoding="utf-8-sig", newline="") as fh:
+                csv_rows = list(_csv.reader(fh))
+            self.assertEqual(len(csv_rows) - 1, len(h.rows()))                         # same records in both
+            self.assertIn("29:96.00/91.00/1.0MB", csv_rows[1])
+            self.assertEqual(sorted(p.name for p in h.dir.iterdir()), ["vidpack_history.csv", "vidpack_history.sqlite"])
+
+    def test_source_bpp_and_efficient_rule(self):
+        from vidpack.core.pipeline import BatchRunner, JobOptions, source_bpp
+        from vidpack.core.probe import MediaInfo
+        from vidpack.core.config import load_presets
+        from vidpack.core.events import Reporter
+
+        def info(codec, kbps, stream_rate=True):
+            v = {"codec_name": codec, "width": 3840, "height": 2160, "avg_frame_rate": "60/1"}
+            if stream_rate:
+                v["bit_rate"] = str(kbps * 1000)
+            return MediaInfo(Path("x"), 0, 0, 0, 0, 10.0, {}, v, [], bit_rate=kbps * 1000 + 300000)
+
+        self.assertAlmostEqual(source_bpp(info("hevc", 24883)), 0.05, places=4)     # 24.9 Mbps 4K60
+        self.assertAlmostEqual(source_bpp(info("hevc", 10000, False)), 10.3e6 / (3840 * 2160 * 60))  # container
+        r = BatchRunner(JobOptions(), {"skip_efficient": {"enabled": True, "hevc_bpp": 0.05, "av1_bpp": 0.04}},
+                        load_presets(), None, Reporter())
+        rule = lambda i: r._efficient(i, source_bpp(i))
+        self.assertIn("源已高效", rule(info("hevc", 20000)))
+        self.assertEqual(rule(info("hevc", 30000)), "")
+        self.assertIn("AV1", rule(info("av1", 15000)))
+        self.assertEqual(rule(info("av1", 22000)), "")                              # 0.044 >= 0.04
+        self.assertEqual(rule(info("h264", 5000)), "")                              # only HEVC / AV1
+        r.settings["skip_efficient"]["enabled"] = False
+        self.assertEqual(rule(info("hevc", 5000)), "")
+
+    def test_aq_param_append(self):
+        from vidpack.core.backends import _append_param
+        self.assertEqual(_append_param(["-x265-params", "keyint=1"], "-x265-params", "aq-mode=3"),
+                         ["-x265-params", "keyint=1:aq-mode=3"])
+        self.assertEqual(_append_param(["-c:v", "x"], "-svtav1-params", "a=1"), ["-c:v", "x", "-svtav1-params", "a=1"])
+
+    def test_menu_aq_and_auto_args_and_quick_test(self):
+        from vidpack import cli, menu
+        from vidpack.core.config import load_presets
+        presets = load_presets()
+        st = menu.load_state({})
+        st.update(aq=True, auto_cq=True, target_mean=96.0, target_low=91.0, auto_min_minutes=3.0)
+        o = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st, presets)))
+        self.assertEqual((o.aq, o.auto_cq, o.target_mean, o.target_low, o.auto_min_seconds, o.auto_range),
+                         (True, True, 96.0, 91.0, 180.0, (24, 36)))
+        st.update(mode="cpu", codec="av1")
+        o = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st, presets)))
+        self.assertEqual(o.auto_range, (33, 45))        # relative range follows the preset (SVT-AV1 CRF 38)
+        st["test_seconds"] = 20                         # quick test: preset parameters only
+        o = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st, presets)))
+        self.assertEqual((o.aq, o.auto_cq), (False, False))
+        default = cli.options_from_args(cli.build_parser().parse_args([]))
+        self.assertEqual((default.aq, default.auto_cq), (False, False))
+
+
 class TestManifest(unittest.TestCase):
     def test_done_and_changed(self):
         with tempfile.TemporaryDirectory() as d:

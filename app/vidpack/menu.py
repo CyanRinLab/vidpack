@@ -18,7 +18,9 @@ from typing import Any, Dict, List, Optional
 
 from . import __version__, cli
 from .core import backends
-from .core.config import APP_DIR, ConfigError, default_paths, load_presets, load_settings, update_local_settings
+from .core.config import (APP_DIR, ConfigError, default_paths, load_presets, load_settings, logs_dir,
+                          update_local_settings)
+from .core.history import MIN_CLASS_SAMPLES, History
 from .core.events import ERROR, WARNING, LogEvent, Reporter
 from .core.pipeline import BatchRunner, default_output_dir, scan
 from .core.tools import ToolNotFound, find_tools
@@ -31,6 +33,8 @@ TYPE_LABEL = {"SDR": "SDR", "HDR": "HDR10", "HLG": "HLG", "DV": "杜比视界", 
 DEFAULT_STATE: Dict[str, Any] = {
     "mode": "gpu", "codec": "hevc", "quality_offset": 0, "test_seconds": 0,
     "discard_larger": False, "redo_changed": False, "input": "", "output": "",
+    "aq": False, "auto_cq": False, "target_mean": 95.0, "target_low": 90.0,
+    "auto_min_minutes": 2.0, "auto_range_rel": [-5, 7],      # search range relative to the preset quality
 }
 
 
@@ -38,9 +42,21 @@ DEFAULT_STATE: Dict[str, Any] = {
 def load_state(settings: Dict[str, Any]) -> Dict[str, Any]:
     state = dict(DEFAULT_STATE)
     state["discard_larger"] = bool(settings.get("output", {}).get("discard_larger", False))
+    ac = settings.get("auto_cq", {})
+    state["target_mean"] = float(ac.get("target_mean", 95.0))
+    state["target_low"] = float(ac.get("target_low", 90.0))
+    state["auto_min_minutes"] = float(ac.get("min_duration_seconds", 120)) / 60
+    state["auto_range_rel"] = [-int(ac.get("range_below", 5)), int(ac.get("range_above", 7))]
     saved = settings.get("menu", {})
     for k, v in saved.items():
-        if k in state and isinstance(v, type(state[k])):
+        if k not in state:
+            continue
+        if isinstance(state[k], float) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            state[k] = float(v)
+        elif k == "auto_range_rel":
+            if isinstance(v, list) and len(v) == 2 and all(isinstance(x, int) for x in v):
+                state[k] = sorted(v)
+        elif isinstance(v, type(state[k])):
             state[k] = v
     state["mode"] = state["mode"] if state["mode"] in ("gpu", "cpu") else "gpu"
     state["codec"] = state["codec"] if state["codec"] in ("hevc", "av1") else "hevc"
@@ -49,8 +65,15 @@ def load_state(settings: Dict[str, Any]) -> Dict[str, Any]:
     return state
 
 
-def build_argv(state: Dict[str, Any]) -> List[str]:
-    """Menu state -> the same arguments `py -3 -m vidpack` takes."""
+def auto_range(state: Dict[str, Any], presets: Dict[str, Any]) -> "tuple[int, int]":
+    """Absolute search range for the current encoder."""
+    base = presets.get("presets", {}).get(f"{state['codec']}-{state['mode']}", {}).get("quality", 29)
+    lo, hi = state["auto_range_rel"]
+    return base + lo, base + hi
+
+
+def build_argv(state: Dict[str, Any], presets: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Menu state -> the same arguments `py -3 -m vidpack` takes. Quick test = preset parameters only."""
     argv: List[str] = []
     if state["input"]:
         argv.append(state["input"])
@@ -64,6 +87,14 @@ def build_argv(state: Dict[str, Any]) -> List[str]:
     argv.append("--discard-larger" if state["discard_larger"] else "--keep-larger")
     if state["redo_changed"]:
         argv.append("--redo-changed")
+    if not state["test_seconds"]:
+        if state["aq"]:
+            argv.append("--aq")
+        if state["auto_cq"]:
+            lo, hi = auto_range(state, presets or {})
+            argv += ["--auto-cq", "--target-vmaf", f"{state['target_mean']:g}", "--target-low",
+                     f"{state['target_low']:g}", "--auto-min-seconds", f"{state['auto_min_minutes'] * 60:g}",
+                     "--auto-range", f"{lo}-{hi}"]
     return argv
 
 
@@ -180,13 +211,14 @@ class Menu:
     def usable(self, mode: str, codec: str) -> bool:
         return self.encoders.get((mode, codec)) is None
 
-    def _fix_codec(self):
+    def _fix_codec(self, state=None):
         """Keep mode/codec on something this computer can run."""
-        if not self.usable(self.state["mode"], self.state["codec"]):
-            for mode, codec in ((self.state["mode"], "hevc"), (self.state["mode"], "av1"),
+        st = self.state if state is None else state
+        if not self.usable(st["mode"], st["codec"]):
+            for mode, codec in ((st["mode"], "hevc"), (st["mode"], "av1"),
                                 ("gpu", "hevc"), ("cpu", "hevc"), ("cpu", "av1")):
                 if self.usable(mode, codec):
-                    self.state["mode"], self.state["codec"] = mode, codec
+                    st["mode"], st["codec"] = mode, codec
                     return
 
     def preset(self, mode=None, codec=None) -> dict:
@@ -200,11 +232,37 @@ class Menu:
     def label_codec(self) -> str:
         return "HEVC（H.265）" if self.state["codec"] == "hevc" else "AV1"
 
+    def q_word(self) -> str:
+        return "CQ" if self.state["mode"] == "gpu" else "CRF"
+
     def label_quality(self) -> str:
-        off = self.state["quality_offset"]
-        p = self.preset()
-        q = f"  → {p['label'].format(q=p['quality'] + off)}" if p else ""
-        return f"{off:+d}{'（默认）' if off == 0 else ''}{q}"
+        p, off, w = self.preset(), self.state["quality_offset"], self.q_word()
+        if not p:
+            return f"偏移 {off:+d}"
+        if self.auto_active():
+            return f"自动寻找（预设 {w} {p['quality']} 只用于短视频和 HDR；寻找时不用偏移和 4:2:2 加成）"
+        base, bonus = p["quality"], p.get("bonus_422", 0)
+        return (f"基准 {w} {base}，偏移 {off:+d}，实际 {w} {base + off}"
+                + (f"（4:2:2 素材 {base + off + bonus}）" if bonus else ""))
+
+    def auto_active(self) -> bool:
+        return self.state["auto_cq"] and not self.state["test_seconds"]
+
+    def label_aq(self) -> str:
+        if self.state["mode"] == "gpu":
+            v = "开（spatial + temporal AQ）" if self.state["aq"] else "关"
+        else:
+            v = "加强（x265 aq-mode=3 / SVT-AV1 variance boost）" if self.state["aq"] else "默认（x265 / SVT-AV1 自带的 AQ）"
+        return v + ("（快速测试时不用）" if self.state["test_seconds"] and self.state["aq"] else "")
+
+    def label_auto(self) -> str:
+        if not self.state["auto_cq"]:
+            return f"关（用预设 {self.q_word()}）"
+        lo, hi = auto_range(self.state, self.presets)
+        st = self.state
+        return (f"开：VMAF ≥ {st['target_mean']:g}，第5百分位 ≥ {st['target_low']:g}，"
+                f"≥ {st['auto_min_minutes']:g} 分钟，{self.q_word()} {lo}～{hi}"
+                + ("（快速测试时不用）" if st["test_seconds"] else ""))
 
     def label_dirs(self) -> "tuple[str, str]":
         in_dir, out_dir = resolve_dirs(self.state, self.settings)
@@ -212,8 +270,35 @@ class Menu:
         lo = f"{out_dir}" + ("" if self.state["output"] else "（默认）")
         return li, lo
 
-    # ---- main loop
+    # ---- top level: 快速开始 / 定制 / 退出
     def run(self) -> int:
+        last = "quick"
+        while True:
+            self.ui.clear()
+            self._header()
+            Choice = self.ui.q.Choice
+            choices = [Choice("▶ 快速开始 — 默认设置：input/ → output/，GPU HEVC，预设 CQ（不开 AQ 和自动寻找）",
+                              value="quick"),
+                       Choice("  定制 — 编码方式、质量、AQ、自动寻找 CQ、文件夹……", value="custom"),
+                       Choice("  查看各类素材统计", value="stats"),
+                       Choice("  退出", value="exit")]
+            pick = self.ui.select("vidpack", choices, default=last, esc_hint="退出")
+            if pick in (BACK, "exit", None):
+                return 0
+            last = pick
+            if pick == "quick":
+                quick = load_state({})
+                quick["discard_larger"] = bool(self.settings.get("output", {}).get("discard_larger", False))
+                self._fix_codec(quick)
+                if self.start(quick) == "exit":
+                    return 0
+            elif pick == "custom":
+                if self.custom() == "exit":
+                    return 0
+            else:
+                self.show_stats()
+
+    def custom(self) -> Optional[str]:
         last = "start"
         while True:
             self.ui.clear()
@@ -222,8 +307,12 @@ class Menu:
             rows = [
                 ("mode", "编码方式", self.label_mode()),
                 ("codec", "编码格式", self.label_codec()),
-                ("quality", "质量偏移", self.label_quality()),
-                ("test", "快速测试", f"只压前 {TEST_SECONDS} 秒" if self.state["test_seconds"] else "关"),
+                ("quality", "质量", self.label_quality()),
+                ("offset", "质量偏移", f"{self.state['quality_offset']:+d}"
+                 + ("（自动寻找时不用）" if self.auto_active() else "（越小越清晰、体积越大）")),
+                ("aq", "自适应量化 AQ", self.label_aq()),
+                ("auto", "自动寻找 CQ", self.label_auto()),
+                ("test", "快速测试", f"只压前 {TEST_SECONDS} 秒（固定用预设参数）" if self.state["test_seconds"] else "关"),
                 ("larger", "压完比原文件大时", "丢弃" if self.state["discard_larger"] else "保留并警告"),
                 ("redo", "改了设置后已完成的文件", "重压" if self.state["redo_changed"] else "跳过"),
                 ("input", "输入文件夹", li),
@@ -232,14 +321,14 @@ class Menu:
             w = max(text_width(r[1]) for r in rows) + 2
             Choice, Sep = self.ui.q.Choice, self.ui.q.Separator
             choices = [Choice(pad(t, w) + v, value=k) for k, t, v in rows]
-            choices += [Sep(" "), Choice("▶ 开始压缩", value="start"), Choice("  退出", value="exit")]
-            pick = self.ui.select("vidpack 主菜单", choices, default=last, esc_hint="退出")
-            if pick in (BACK, "exit", None):
-                return 0
+            choices += [Sep(" "), Choice("▶ 开始压缩", value="start"), Choice("  返回上一级", value="back")]
+            pick = self.ui.select("定制", choices, default=last, esc_hint="返回上一级")
+            if pick in (BACK, "back", None):
+                return None
             last = pick
             if pick == "start":
                 if self.start() == "exit":
-                    return 0
+                    return "exit"
             else:
                 getattr(self, f"edit_{pick}")()
 
@@ -284,6 +373,117 @@ class Menu:
         self._set("codec", self.ui.select(f"编码格式（{self.label_mode()}）", choices, default=self.state["codec"]))
 
     def edit_quality(self):
+        self.edit_offset()
+
+    def edit_aq(self):
+        Choice = self.ui.q.Choice
+        if self.state["mode"] == "gpu":
+            choices = [Choice("关（默认）", value=False),
+                       Choice("开 — NVENC spatial + temporal AQ：细节和暗部分配更多码率（显卡不支持会自动去掉）",
+                              value=True)]
+        else:
+            choices = [Choice("默认 — x265 / SVT-AV1 自带的 AQ，参数不变", value=False),
+                       Choice("加强 — x265 aq-mode=3、SVT-AV1 enable-variance-boost=1（不支持会自动去掉）",
+                              value=True)]
+        self._set("aq", self.ui.select("自适应量化 AQ（快速测试时固定不用）", choices, default=self.state["aq"]))
+
+    def edit_auto(self):
+        Choice = self.ui.q.Choice
+        last = "toggle"
+        while True:
+            st, w = self.state, self.q_word()
+            lo, hi = auto_range(st, self.presets)
+            choices = [Choice(f"开关：{'开' if st['auto_cq'] else '关'}", value="toggle")]
+            if st["auto_cq"]:
+                choices += [
+                    Choice(f"画质目标：VMAF 平均 ≥ {st['target_mean']:g}，第5百分位帧 ≥ {st['target_low']:g}",
+                           value="target"),
+                    Choice(f"长度阈值：{st['auto_min_minutes']:g} 分钟（更短的视频直接用预设 {w}）", value="minlen"),
+                    Choice(f"搜索范围：{w} {lo}～{hi}", value="range")]
+            choices += [Choice("返回", value="back")]
+            print("\n自动寻找 CQ：按场景和时间抽 3～5 段样片，2～4 次试编码找出满足画质目标的最大 CQ。"
+                  "\nHDR（HLG / PQ / 杜比视界）直接用预设；寻找时不用质量偏移和 4:2:2 加成。"
+                  + ("\nCPU 模式试编码很慢，每个视频可能要多花 10 分钟以上。" if st["mode"] == "cpu" else ""))
+            pick = self.ui.select("自动寻找 CQ", choices, default=last)
+            if pick in (BACK, "back", None):
+                return
+            last = pick
+            if pick == "toggle":
+                self._set("auto_cq", not st["auto_cq"])
+            elif pick == "target":
+                opts = [((95.0, 90.0), "VMAF 平均 ≥ 95，第5百分位 ≥ 90（默认）"),
+                        ((93.0, 88.0), "≥ 93 / ≥ 88 — 更省空间"),
+                        ((97.0, 93.0), "≥ 97 / ≥ 93 — 更高画质")]
+                ch = [Choice(t, value=v) for v, t in opts] + [Choice("自定义……", value="custom")]
+                cur = (st["target_mean"], st["target_low"])
+                r = self.ui.select("画质目标", ch, default=cur if cur in [v for v, _ in opts] else "custom")
+                if r == "custom":
+                    r = self._ask_pair("输入 VMAF 平均目标和第5百分位目标，例如 95 90：", cur, 50, 100)
+                if r not in (BACK, None):
+                    self.state["target_mean"], self.state["target_low"] = float(r[0]), float(r[1])
+                    self.save()
+            elif pick == "minlen":
+                ch = [Choice(f"{m:g} 分钟" + ("（默认）" if m == 2 else "") if m else "0 — 所有 SDR 视频都寻找",
+                             value=float(m)) for m in (0, 1, 2, 3, 5, 10)]
+                self._set("auto_min_minutes", self.ui.select("长度阈值", ch, default=st["auto_min_minutes"]))
+            elif pick == "range":
+                base = self.preset().get("quality", 29)
+                opts = [([-5, 7], "（默认）"), ([-7, 9], "— 更宽"), ([-3, 5], "— 更窄")]
+                ch = [Choice(f"{w} {base + a}～{base + b} {t}", value=v) for (v, t) in opts for a, b in [v]]
+                ch += [Choice("自定义……", value="custom")]
+                r = self.ui.select(f"搜索范围（预设 {w} {base}）", ch,
+                                   default=st["auto_range_rel"] if st["auto_range_rel"] in [v for v, _ in opts] else "custom")
+                if r == "custom":
+                    r = self._ask_pair(f"输入范围下限和上限，例如 {base - 5} {base + 7}：", (lo, hi), 1, 63)
+                    r = [int(r[0]) - base, int(r[1]) - base] if r not in (BACK, None) else r
+                if r not in (BACK, None):
+                    self._set("auto_range_rel", sorted(int(x) for x in r))
+
+    def _ask_pair(self, message: str, current, lo: float, hi: float):
+        def validate(text):
+            try:
+                a, b = (float(x) for x in text.replace(",", " ").replace("～", " ").replace("-", " ").split())
+            except ValueError:
+                return "请输入两个数字，用空格分开"
+            return True if lo <= a <= hi and lo <= b <= hi else f"数字要在 {lo:g}～{hi:g} 之间"
+        q = self.ui.q.text(message, default=f"{current[0]:g} {current[1]:g}", validate=validate, qmark="",
+                           **self.ui.io)
+        r = self.ui._esc(q).unsafe_ask()
+        if r in (BACK, None):
+            return BACK
+        a, b = (float(x) for x in r.replace(",", " ").replace("～", " ").replace("-", " ").split())
+        return (a, b)
+
+    def show_stats(self):
+        self.ui.clear()
+        stats = History(logs_dir(self.settings)).class_stats()
+        print("各类素材统计（来自 logs/vidpack_history.sqlite，测试运行和失败的不算）\n")
+        if not stats:
+            print("  还没有记录。压缩过视频后这里会按类别汇总。")
+        else:
+            heads = ("素材类别（相机 | ISO | 分辨率 | 帧率 | 类型 | 色度）", "预设", "AQ", "文件", "已寻找",
+                     "平均最佳 CQ", "平均压缩率")
+            rows = []
+            for st in stats:
+                mq = f"{st.mean_q:.1f} ± {st.std_q:.1f}" if st.mean_q is not None else "—"
+                rows.append((st.class_key, st.preset, "开" if st.aq else "关", str(st.files), str(st.searched), mq,
+                             f"{st.mean_ratio:.0%}" if st.mean_ratio else "—"))
+            ws = [max(text_width(h), *(text_width(r[i]) for r in rows)) for i, h in enumerate(heads)]
+            print("  " + "  ".join(pad(h, ws[i]) for i, h in enumerate(heads)))
+            for r in rows:
+                print("  " + "  ".join(pad(c, ws[j]) for j, c in enumerate(r)))
+            ready = [st for st in stats if st.searched >= MIN_CLASS_SAMPLES and st.mean_q is not None]
+            print()
+            if ready:
+                print("建议（只是建议，不会自动修改 presets.json）：")
+                for st in ready:
+                    print(f"  {st.class_key} / {st.preset}：自动寻找会从 {round(st.mean_q)} 开始试；"
+                          f"如果这类素材很多，可以考虑把预设改成 {round(st.mean_q)}")
+            else:
+                print(f"某一类自动寻找过 {MIN_CLASS_SAMPLES} 个以上视频后，会用它的平均最佳 CQ 作为起点，并在这里给出建议。")
+        self.ui.select("", [self.ui.q.Choice("返回", value="back")])
+
+    def edit_offset(self):
         Choice, p = self.ui.q.Choice, self.preset()
         choices = []
         for off in range(-3, 4):
@@ -334,8 +534,9 @@ class Menu:
                        "默认：input/ → output/；其他输入文件夹 → 它旁边的 <名>_vidpack", must_exist=False)
 
     # ---- preview -> run -> after
-    def start(self) -> Optional[str]:
-        argv = build_argv(self.state)
+    def start(self, state=None) -> Optional[str]:
+        state = self.state if state is None else state
+        argv = build_argv(state, self.presets)
         args = cli.build_parser().parse_args(argv)
         opts = cli.options_from_args(args)
         runner = BatchRunner(opts, self.settings, self.presets, self.tools, Reporter())
@@ -348,7 +549,7 @@ class Menu:
             self.ui.select("", [self.ui.q.Choice("返回主菜单", value="back")])
             return None
         self.ui.clear()
-        self.show_preview(plan, argv)
+        self.show_preview(plan, argv, runner, state)
         n = len(plan.to_encode)
         Choice = self.ui.q.Choice
         choices = ([Choice(f"▶ 开始压缩（{n} 个文件）", value="go")] if n else []) + \
@@ -386,21 +587,30 @@ class Menu:
     def _c(self, level: str, text: str) -> str:
         return f"{cli.COLORS.get(level, '')}{text}{cli.RESET}" if self.color else text
 
-    def show_preview(self, plan, argv: List[str]):
+    def show_preview(self, plan, argv: List[str], runner=None, state=None):
+        state = self.state if state is None else state
         todo, skipped, failed = plan.to_encode, plan.skipped, plan.failed
         print("预览（还没有开始压缩）\n")
         print(f"  输入  {plan.in_dir}")
         print(f"  输出  {plan.out_dir}")
-        extra = f"   测试模式：只压前 {self.state['test_seconds']} 秒" if self.state["test_seconds"] else ""
-        print(f"  编码  {plan.backend_label} / {plan.preset_key}   质量偏移 {self.state['quality_offset']:+d}{extra}")
+        extra = f"   测试模式：只压前 {state['test_seconds']} 秒（预设参数）" if state["test_seconds"] else ""
+        if runner is not None and runner.auto_on:
+            c = runner.auto_cfg
+            qdesc = (f"自动寻找 {runner.q_word}：VMAF 平均 ≥ {c['target_mean']:g}，第{c['pct']:g}百分位 ≥ "
+                     f"{c['target_low']:g}，≥ {c['min_seconds'] / 60:g} 分钟，范围 {c['lo']}～{c['hi']}")
+        else:
+            qdesc = f"质量偏移 {state['quality_offset']:+d}"
+        aq = "   AQ 开" if runner is not None and runner.aq_applied else ""
+        print(f"  编码  {plan.backend_label} / {plan.preset_key}   {qdesc}{aq}{extra}")
         print(f"  视频  共 {plan.total} 个：要压 {len(todo)} 个，跳过 {len(skipped)} 个"
               + (f"，无法读取 {len(failed)} 个" if failed else ""))
         for ev in plan.messages:
             print("  " + self._c(ev.level, ev.message))
         if todo:
-            rows = [(it.rel, it.out_rel, TYPE_LABEL.get(it.cls.type, it.cls.type), it.encoder_label)
-                    for it in todo]
-            heads = ("原文件", "新文件名", "类型", "编码器 / 质量")
+            rows = [(it.rel, it.out_rel, TYPE_LABEL.get(it.cls.type, it.cls.type),
+                     runner.enc_name if runner is not None else it.encoder_label,
+                     runner.describe_q(it) if runner is not None else "") for it in todo]
+            heads = ("原文件", "新文件名", "类型", "编码器", "质量")
             ws = [max(text_width(h), *(text_width(r[i]) for r in rows)) for i, h in enumerate(heads)]
             try:
                 cols = os.get_terminal_size().columns
@@ -413,7 +623,7 @@ class Menu:
                     print(f"{i:>2} " + "  ".join(pad(c, ws[j]) for j, c in enumerate(r)))
             else:
                 for i, r in enumerate(rows, 1):
-                    print(f"{i:>2} {r[0]}\n     → {r[1]}   {r[2]}   {r[3]}")
+                    print(f"{i:>2} {r[0]}\n     → {r[1]}   {r[2]}   {r[3]}   {r[4]}")
         if skipped:
             print("\n  跳过（之前已完成）：" + "、".join(it.rel for it in skipped[:8])
                   + (f" 等 {len(skipped)} 个" if len(skipped) > 8 else ""))
