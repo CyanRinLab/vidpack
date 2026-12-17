@@ -7,6 +7,7 @@ presets.json, and append it to GPU_BACKENDS.
 """
 from __future__ import annotations
 
+import re
 from typing import Dict, List, Optional, Tuple
 
 from .tools import Tools, has_encoder, run
@@ -36,8 +37,11 @@ def test_encode(tools: Tools, encoder: str, extra: List[str] = ()) -> Optional[s
     except Exception as e:   # timeout, missing binary
         return str(e)
     if r.returncode != 0:
-        lines = (r.stderr or "").strip().splitlines()
-        return lines[-1] if lines else f"exit code {r.returncode}"
+        for line in (r.stderr or "").strip().splitlines():
+            line = re.sub(r"^(\[[^\]]*\]\s*)+", "", line).strip()   # drop "[enc @ 0x..]" prefixes
+            if line:
+                return line                                          # first line holds the cause
+        return f"exit code {r.returncode}"
     return None
 
 
