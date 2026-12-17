@@ -29,6 +29,9 @@ from time import monotonic
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT))           # share the VMAF and search code with the engine
+from vidpack.core import quality         # noqa: E402
+from vidpack.core.quality import first_error, percentile   # noqa: E402,F401
 SAMPLES = HERE / "samples"
 RESULTS = HERE / "results"
 EXE = ".exe" if os.name == "nt" else ""
@@ -167,24 +170,6 @@ def supported(ffmpeg: str, args) -> str:
     return first_error(r.stderr) or f"exit {r.returncode}"
 
 
-def first_error(stderr: str) -> str:
-    """First FFmpeg error line without the '[enc @ 0x...]' prefix: that is where the cause is."""
-    for line in (stderr or "").strip().splitlines():
-        line = re.sub(r"^(\[[^\]]*\]\s*)+", "", line).strip()
-        if line:
-            return line
-    return ""
-
-
-def percentile(values, pct):
-    v = sorted(values)
-    if not v:
-        return 0.0
-    k = (len(v) - 1) * pct / 100
-    lo, hi = int(k), min(int(k) + 1, len(v) - 1)
-    return v[lo] + (v[hi] - v[lo]) * (k - lo)
-
-
 class Evaluator:
     def __init__(self, ffmpeg, ffprobe, work: Path, model: str, threads: int, max_seconds: float):
         self.ffmpeg, self.ffprobe, self.work = ffmpeg, ffprobe, work
@@ -204,22 +189,11 @@ class Evaluator:
         return out, secs
 
     def vmaf(self, dist: Path, ref: Path):
-        log = f"vmaf_{dist.stem}.json"
+        # Shared with the engine (vidpack/core/quality.py). Full resolution, CPU libvmaf, as before.
         lim = ["-t", str(self.max_seconds)] if self.max_seconds else []
-        # Align by frame number, not timestamp: robust against odd timestamps in samples.
-        graph = ("[0:v]setpts=N/(FRAME_RATE*TB),format=yuv420p10le[d];"
-                 "[1:v]setpts=N/(FRAME_RATE*TB),format=yuv420p10le[r];"
-                 f"[d][r]libvmaf=model=version={self.model}:log_fmt=json:log_path={log}:n_threads={self.threads}"
-                 ":shortest=1")
-        cmd = [self.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-noautorotate", "-i", str(dist),
-               "-noautorotate", *lim, "-i", str(ref), "-lavfi", graph, "-f", "null", "-"]
-        r = run(cmd, cwd=self.work)    # relative log path: avoids escaping "C:" in the filter string
-        if r.returncode != 0:
-            raise RuntimeError("VMAF 失败：" + (r.stderr.strip().splitlines()[-1] if r.stderr.strip() else ""))
-        data = json.loads((self.work / log).read_text(encoding="utf-8"))
-        frames = [f["metrics"]["vmaf"] for f in data.get("frames", [])]
-        mean = data.get("pooled_metrics", {}).get("vmaf", {}).get("mean") or (sum(frames) / len(frames))
-        return mean, percentile(frames, 1), len(frames)
+        res = quality.vmaf(self.ffmpeg, dist, ref, self.work, ref_args=lim, model=self.model,
+                           threads=self.threads, use_cuda=False)
+        return res.mean, res.low(1), len(res.frames)
 
     def evaluate(self, sample: Path, info: dict, args, tag: str) -> dict:
         out, secs = self.encode(sample, args, tag)
@@ -347,15 +321,7 @@ def cmd_search(a):
         return cache[q][0]
 
     # Largest q (most compression) that still passes on every sample; assumes quality falls as q rises.
-    best = None
-    if test(lo):
-        best = lo
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if test(mid):
-                lo, best = mid, mid
-            else:
-                hi = mid - 1
+    best = quality.bisect_max_q(test, lo, hi)
     payload = header(a, "search", spec, samples, ver)
     payload.update(range=a.range or spec["range"], best_q=best, runs=all_rows)
     save_results(payload, all_rows)
