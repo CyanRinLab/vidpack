@@ -108,6 +108,7 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(classify.device_code(dji, SETTINGS)[0], "OSN")
         self.assertEqual(classify.device_code(unknown, SETTINGS)[0], "CAM")
         self.assertEqual(classify.device_code(make_info(), SETTINGS)[0], "UNK")
+        self.assertEqual(classify.device_code(make_info({"encoder": "Lavf63.16.100"}), SETTINGS)[0], "UNK")
 
 
 class TestManifest(unittest.TestCase):

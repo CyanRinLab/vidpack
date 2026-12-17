@@ -35,6 +35,8 @@ def device_string(info: MediaInfo) -> str:
                   str(info.exif_tag("Encoder", "Information") or "")]
     seen, out = set(), []
     for p in (x.strip() for x in parts if x and x.strip()):
+        if p.lower().startswith(("lavf", "lavc")):   # written by FFmpeg itself, says nothing about the camera
+            continue
         if p.lower() not in seen:
             seen.add(p.lower())
             out.append(p)

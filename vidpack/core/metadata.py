@@ -24,9 +24,12 @@ MAP_TO_XMP = ["-XMP-tiff:all<all", "-XMP-exif:all<all", "-XMP-exifEX:all<all", "
 
 def copy_tags(et: ExifTool, src: Path, dst: Path, comment: str, map_to_xmp: bool = True) -> Optional[str]:
     """exiftool -tagsFromFile src -all:all -overwrite_original dst (+ mappings). None if OK, else error."""
-    args = ["-m", "-q", "-q", "-tagsFromFile", str(src), "-all:all", *EXCLUDE]
+    # Mappings come first: in ExifTool the later copy wins, so tags the source already has in
+    # the same group (e.g. an iPhone's Keys:GPSCoordinates with altitude) override the mapping.
+    args = ["-m", "-q", "-q", "-tagsFromFile", str(src)]
     if map_to_xmp:
         args += MAP_TO_XMP
+    args += ["-all:all", *EXCLUDE]
     if comment:
         args.append(f"-Keys:Comment={comment}")
     args += ["-overwrite_original", str(dst)]
@@ -110,6 +113,8 @@ def compare(src: KeyMeta, dst: KeyMeta) -> List[str]:
         problems.append(f"拍摄时间不一致（源 {src.capture}，输出 {dst.capture}）")
     if src.gps and not dst.gps:
         problems.append("GPS 位置丢失")
+    elif src.gps and dst.gps and src.gps != dst.gps:
+        problems.append(f"GPS 不一致（源 {src.gps}，输出 {dst.gps}）")
     if src.make and not dst.make:
         problems.append(f"品牌丢失（{src.make}）")
     if src.model and not dst.model:
