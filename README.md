@@ -1,31 +1,89 @@
 # vidpack
 
-基于 FFmpeg 的视频批量压缩工具，用于长期归档：10-bit HEVC / AV1 输出，保留 HDR、色彩标签和拍摄元数据，原文件绝不修改。
+基于 FFmpeg 的视频批量压缩工具，用于长期归档：10-bit HEVC / AV1 输出，保留 HDR、色彩标签和拍摄元数据，按“拍摄时间_来源_类型”重命名，原文件绝不修改。
 
-> 状态：开发中。当前可用的是原版 PowerShell 脚本 `Compress-Videos.ps1`；Python 版（核心引擎 + CLI，以后加 PySide6 GUI）正在编写。
-
-## 现有脚本（PowerShell）
-
-把视频放进脚本所在文件夹，双击运行：
-
-- `Run_GPU_Fast.cmd`：H.265，NVIDIA NVENC，速度快
-- `Run_CPU_Smallest.cmd`：H.265，x265，体积最小但很慢
-
-结果在 `Compressed` 子文件夹；已完成的文件会跳过，可以重复运行。
-
-| 编码 | 编码器 | 质量值 |
-|------|--------|--------|
-| HEVC | CPU (x265) | CRF 26 |
-| HEVC | GPU (NVENC) | CQ 29 |
-| AV1 | CPU (SVT-AV1) | CRF 38 |
-| AV1 | GPU (NVENC) | CQ 35 |
-
-参数经过校准，目标约 VMAF 98。
+核心引擎（`vidpack/core`）和外壳（目前是命令行，以后加 PySide6 GUI）分开：引擎不打印任何东西，进度通过事件回调报告。
 
 ## 依赖
 
-- [FFmpeg](https://ffmpeg.org/)（含 ffprobe，需在 PATH 中）
-- [ExifTool](https://exiftool.org/)（Python 版用于补回相机元数据，可选）
+- Python 3.10+（Windows 上用 `py -3`）
+- [FFmpeg](https://ffmpeg.org/) 含 ffprobe。查找顺序：`settings.json` 的 `tools.ffmpeg_dir` → 项目 `tools/` 文件夹 → PATH
+- [ExifTool](https://exiftool.org/)（可选，强烈建议）：放在 `tools/exiftool/exiftool.exe` 或 PATH。没有时跳过元数据补写，不会中断
+
+除此之外没有任何第三方 Python 包。
+
+## 使用
+
+双击 `vidpack_GPU.cmd`（或 `vidpack_CPU.cmd`），把文件夹拖上去或粘贴路径。命令行：
+
+```powershell
+py -3 -m vidpack "D:\Videos\2026"                      # GPU（NVENC HEVC），输出到 D:\Videos\2026_vidpack
+py -3 -m vidpack "D:\Videos\2026" --test-seconds 20    # 每个文件只压前 20 秒，先看效果
+py -3 -m vidpack "D:\Videos\2026" --mode cpu           # x265，体积最小但很慢
+py -3 -m vidpack "D:\Videos\2026" --codec av1          # NVENC AV1（RTX 40 系及以后）
+py -3 -m vidpack "D:\Videos\2026" --dry-run            # 只看文件名计划
+py -3 -m vidpack --check                                # 检查工具和 GPU 编码器
+```
+
+| 选项 | 说明 |
+|---|---|
+| `-o, --output` | 输出文件夹（默认输入文件夹旁边的 `<名>_vidpack`），子文件夹结构照原样复制 |
+| `--quality-offset N` | + 更小 / 质量更低，- 更大 / 质量更高 |
+| `--discard-larger` | 压完不比原文件小就删除输出，并记录下来，下次不再压 |
+| `--redo-changed` | 已完成的文件如果当时的编码设置不同，就重新压（默认跳过） |
+| `--type LOG` | 强制所有文件的类型（识别不了的 Log 素材）；也可以在 `settings.json` 的 `type_rules` 里按文件夹指定 |
+
+## 编码参数（presets.json）
+
+| 预设 | 编码器 | 质量 |
+|---|---|---|
+| `hevc-gpu`（默认） | NVENC HEVC，p7 / tune hq / multipass fullres / lookahead 32 | CQ 29 |
+| `av1-gpu` | NVENC AV1 | CQ 35 |
+| `hevc-cpu` | x265 slow | CRF 26 |
+| `av1-cpu` | SVT-AV1 preset 5 | CRF 38 |
+
+全部输出 10-bit 4:2:0，GOP 2 秒，HEVC 用 `hvc1` 标签；4:2:2 / 4:4:4 素材质量值加成（HEVC/NVENC −1，SVT-AV1 −2）。参数只在 `presets.json` 里改。想找更好的参数，用独立的调优工具 [tools/tuning](tools/tuning/README.md)。
+
+## 素材处理
+
+- **SDR**（8/10-bit）：照常压，输出 10-bit
+- **HLG / HDR10（PQ）**：保留 HDR，不做色调映射；色彩标签、母版显示元数据和 MaxCLL/MaxFALL 都带过去，压完用 ffprobe 检查，缺了会在日志里警告
+- **杜比视界**：NVENC 保不住 RPU，按基础层（iPhone 是 HLG）保留，日志注明“杜比视界层已丢失”
+- **Log**（F-Log / F-Log2 / Canon Log）：通过 ExifTool 标签识别，当普通 10-bit 压，不套 LUT
+- **可变帧率**：`-fps_mode passthrough`，保持原始时间戳
+- **旋转**：`-noautorotate`，保留原始方向标记，不改像素
+- **音频**：AAC/MP3/AC3/EAC3/ALAC/Opus 直接复制，PCM 等转 AAC 320k；FFmpeg 处理不了的音轨（如 iPhone 空间音频 APAC）跳过并警告
+
+## 元数据
+
+- FFmpeg：`-map_metadata 0`；之后 ExifTool `-tagsFromFile 源 -all:all -overwrite_original`，并把相机标签映射进 XMP 和 QuickTime Keys（MP4 存不了 EXIF / 厂商私有标签）
+- QuickTime Keys 只写一份：有 ExifTool 时由 ExifTool 写（标准位置 `moov/meta`）；没有 ExifTool 时由 FFmpeg `-movflags use_metadata_tags` 写（`settings.json` 的 `metadata.ffmpeg_metadata_tags`）
+- 原文件名写进 comment；文件系统的创建 / 修改时间照搬
+- 压完对比拍摄时间、GPS、品牌型号，有缺失或不一致就写进日志和 CSV
+
+## 文件名
+
+默认 `YYMMDD_HHMM_来源_类型.mp4`，例如 `261217_1430_IPH_HDR.mp4`。
+
+- 时间：Apple `creationdate`（带时区）→ EXIF `DateTimeOriginal`（+`OffsetTimeOriginal`）→ `creation_time`（UTC 换算成本机时间）→ 文件修改时间
+- 来源：`settings.json` 的 `devices` 映射成 3 个字母，识别不了用 `CAM`，完全没有信息用 `UNK`
+- 类型：`SDR` / `HDR`（PQ）/ `HLG` / `DV` / `LOG`，`naming.omit_sdr` 可省略 SDR
+- 同一分钟重名按拍摄时间加 `_2`、`_3`；模板在 `settings.json` 的 `naming` 里改
+
+## 输出文件夹里有什么
+
+- 压好的视频（子文件夹结构同输入）
+- `vidpack_manifest.json`：断点续跑清单（源路径 + 大小 + 修改时间 → 输出）。按它判断“已完成”，不看文件名
+- `vidpack_report_*.csv`：原路径、新文件名、来源设备、HDR 类型、编码器、大小、压缩率、耗时、状态、备注
+- `vidpack_log_*.txt`
+
+## 开发
+
+```powershell
+py -3 -m unittest discover tests
+```
+
+原版 PowerShell 脚本 `Compress-Videos.ps1`（`Run_*.cmd`）和未测试的 Python 改写版 `legacy/compress_videos.py` 保留作参考。
 
 ## 许可证
 
