@@ -1,0 +1,42 @@
+{
+  "_comment": "Encoding presets. {q} = quality value, {gop} = frames between keyframes. Edit here instead of in the code.",
+  "gop_seconds": 2,
+  "audio": {
+    "copy_codecs": ["aac", "mp3", "ac3", "eac3", "alac", "opus"],
+    "fallback_codec": "aac",
+    "fallback_bitrate": "320k"
+  },
+  "presets": {
+    "hevc-cpu": {
+      "label": "x265 CRF {q}",
+      "quality": 26,
+      "bonus_422": -1,
+      "args": ["-c:v", "libx265", "-preset", "slow", "-crf", "{q}", "-pix_fmt", "yuv420p10le",
+               "-x265-params", "keyint={gop}:log-level=error", "-tag:v", "hvc1"]
+    },
+    "hevc-gpu": {
+      "label": "NVENC HEVC CQ {q}",
+      "quality": 29,
+      "bonus_422": -1,
+      "args": ["-c:v", "hevc_nvenc", "-cq", "{q}", "-profile:v", "main10", "-g", "{gop}",
+               "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-b:v", "0", "-maxrate", "400M",
+               "-bufsize", "800M", "-multipass", "fullres", "-rc-lookahead", "32", "-pix_fmt", "p010le",
+               "-tag:v", "hvc1"]
+    },
+    "av1-cpu": {
+      "label": "SVT-AV1 CRF {q}",
+      "quality": 38,
+      "bonus_422": -2,
+      "args": ["-c:v", "libsvtav1", "-preset", "5", "-crf", "{q}", "-pix_fmt", "yuv420p10le",
+               "-g", "{gop}", "-svtav1-params", "tune=0"]
+    },
+    "av1-gpu": {
+      "label": "NVENC AV1 CQ {q}",
+      "quality": 35,
+      "bonus_422": -1,
+      "args": ["-c:v", "av1_nvenc", "-cq", "{q}", "-g", "{gop}",
+               "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-b:v", "0", "-maxrate", "400M",
+               "-bufsize", "800M", "-multipass", "fullres", "-rc-lookahead", "32", "-pix_fmt", "p010le"]
+    }
+  }
+}
