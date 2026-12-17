@@ -12,7 +12,8 @@ from .probe import MediaInfo
 
 # Source tags never copied: they describe the old file / a JPEG thumbnail, not the new video.
 EXCLUDE = ["--Track*:all", "--Orientation", "--ImageWidth", "--ImageHeight", "--BitsPerSample",
-           "--YCbCrSubSampling", "--YCbCrPositioning", "--ThumbnailImage", "--PreviewImage"]
+           "--YCbCrSubSampling", "--YCbCrPositioning", "--ThumbnailImage", "--PreviewImage",
+           "--MajorBrand", "--MinorVersion", "--CompatibleBrands"]   # container brand of the old file
 
 # MP4 cannot store EXIF / maker-note groups, so camera tags are also mapped into XMP and
 # QuickTime Keys (read by Apple Photos, Premiere, Resolve, Windows Explorer).

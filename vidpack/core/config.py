@@ -36,7 +36,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "log_detection": [],
     "type_rules": [],
     "audio": {"skip_codecs": ["apac"]},
-    "metadata": {"exiftool_copy": True, "map_to_xmp": True},
+    "metadata": {"exiftool_copy": True, "map_to_xmp": True, "ffmpeg_metadata_tags": "auto"},
 }
 
 

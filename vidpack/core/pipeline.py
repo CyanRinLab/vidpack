@@ -362,7 +362,8 @@ class BatchRunner:
         for k in info.format_tags:                 # drop language variants like comment-eng
             if k.lower().startswith("comment-"):
                 cmd += ["-metadata", f"{k}="]
-        cmd += ["-movflags", "+faststart+use_metadata_tags", "-f", CONTAINER_FORMAT[self.container], str(tmp_path)]
+        cmd += ["-movflags", "+faststart" + ("+use_metadata_tags" if self._ffmpeg_keys() else ""),
+                "-f", CONTAINER_FORMAT[self.container], str(tmp_path)]
 
         expect = min(opt.test_seconds, info.duration) if opt.test_seconds and info.duration else info.duration
         t0 = monotonic()
@@ -433,6 +434,20 @@ class BatchRunner:
                             {"encoder": res.encoder, "type": cls.type})
         rep.emit(FileFinished(idx, res))
         return res
+
+    def _ffmpeg_keys(self) -> bool:
+        """Should FFmpeg write QuickTime keys (use_metadata_tags)?
+
+        auto: only when ExifTool will not run. If both write keys, the file ends up with two
+        Keys boxes (FFmpeg's in moov/udta/meta, ExifTool's in moov/meta) and readers such as
+        ffprobe pair keys with the wrong values. ExifTool copies every com.apple.quicktime.*
+        key into the standard Apple location instead.
+        """
+        meta = self.settings.get("metadata", {})
+        mode = meta.get("ffmpeg_metadata_tags", "auto")
+        if isinstance(mode, bool):
+            return mode
+        return not (self.et.available and meta.get("exiftool_copy", True))
 
     def _run_ffmpeg(self, cmd: List[str], expect: float, idx: int):
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,

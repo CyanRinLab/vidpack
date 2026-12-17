@@ -77,8 +77,9 @@
   },
 
   "metadata": {
-    "_comment": "exiftool_copy: run exiftool -tagsFromFile after encoding. map_to_xmp: also copy camera tags into XMP and QuickTime Keys, because MP4 cannot hold EXIF / maker-note groups.",
+    "_comment": "exiftool_copy: run exiftool -tagsFromFile after encoding. map_to_xmp: also copy camera tags into XMP and QuickTime Keys, because MP4 cannot hold EXIF / maker-note groups. ffmpeg_metadata_tags: auto = FFmpeg writes QuickTime keys (-movflags use_metadata_tags) only when ExifTool does not run, so the file never gets two Keys boxes; true / false to force.",
     "exiftool_copy": true,
-    "map_to_xmp": true
+    "map_to_xmp": true,
+    "ffmpeg_metadata_tags": "auto"
   }
 }
