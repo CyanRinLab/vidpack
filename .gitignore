@@ -60,9 +60,7 @@ desktop.ini
 .vscode/
 .idea/
 
-# Local test footage and its output
-test sample/
-test sample_vidpack/
+# Output folders next to a chosen input folder
 *_vidpack/
 
 # Settings for this computer only (copy settings.local.example.json)

@@ -19,7 +19,7 @@ APP_DIR = app_dir()
 
 
 def project_dir() -> Path:
-    """Folder the user works in (holds input/, output/ and the .cmd launchers).
+    """Folder the user works in (holds input/, output/ and vidpack.cmd).
     The code lives in its app/ subfolder."""
     return APP_DIR.parent if APP_DIR.name.lower() == "app" else APP_DIR
 

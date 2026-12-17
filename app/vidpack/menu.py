@@ -157,7 +157,7 @@ class Ui:
 
     def pause(self):
         if self.interactive:
-            cli._wait_for_key()
+            wait_for_key()
 
 
 # ---------------------------------------------------------------------- the menu
@@ -422,6 +422,19 @@ class Menu:
         print("\n  等效命令（在 app 文件夹里）：" + command_line(argv) + "\n")
 
 
+def wait_for_key():
+    """Keep the double-clicked window open so a message can be read. Skipped without a console."""
+    if not (sys.stdin and sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    print("\n按任意键关闭窗口……", end="", flush=True)
+    try:
+        import msvcrt
+        msvcrt.getch()
+    except ImportError:
+        input()
+    print()
+
+
 def open_folder(path: Path):
     path.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
@@ -435,8 +448,8 @@ def open_folder(path: Path):
 def _missing_questionary() -> int:
     print("菜单需要 Python 包 questionary，还没有安装。请在命令行里运行：\n")
     print(f'    py -3 -m pip install -r "{REQUIREMENTS}"\n')
-    print("装好后再双击 vidpack.cmd。不想装的话，也可以继续用 压缩_GPU.cmd 等快捷方式。")
-    cli._wait_for_key()
+    print("装好后再双击 vidpack.cmd。不装也可以在 app 文件夹里直接用命令行：py -3 -m vidpack --help")
+    wait_for_key()
     return 3
 
 

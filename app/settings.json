@@ -8,7 +8,7 @@
   },
 
   "paths": {
-    "_comment": "Used when no folder is given (double-click on a .cmd). Relative paths are relative to the project folder (the one with input/ and output/).",
+    "_comment": "Used when no folder is given (the menu default, or `py -3 -m vidpack` without a folder). Relative paths are relative to the project folder (the one with input/ and output/).",
     "default_input": "input",
     "default_output": "output"
   },

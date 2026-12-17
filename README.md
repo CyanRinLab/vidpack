@@ -8,10 +8,7 @@
 vidpack/
 ├─ input/            把要压缩的视频放这里（可以有子文件夹）
 ├─ output/           压缩结果、CSV 报告、续跑清单
-├─ vidpack.cmd       双击：菜单（推荐）
-├─ 压缩_GPU.cmd      快捷方式：直接处理 input/ → output/（NVIDIA 显卡，快）
-├─ 压缩_CPU.cmd      快捷方式：同上，用 CPU（体积最小，很慢）
-├─ 快速测试.cmd      快捷方式：同上，每个文件只压前 20 秒，先看效果
+├─ vidpack.cmd       双击打开菜单（唯一入口）
 └─ app/              程序、配置和工具
 ```
 
@@ -40,11 +37,11 @@ vidpack/
 py -3 -m pip install -r app\requirements.txt
 ```
 
-不想装的话，三个快捷方式 `.cmd` 不需要它：双击直接按默认设置处理 `input/` → `output/`，跑完停在窗口里显示汇总，按任意键关闭。
+不想装的话，可以在 `app` 文件夹里直接用下面的命令行，它不需要 questionary。
 
 - 原视频**绝不修改、绝不删除**。`output/` 里的子文件夹结构和 `input/` 一样
 - 可以随时再运行：已经压过的文件按 `output/vidpack_manifest.json` 跳过，只压新放进来的
-- 也可以把任意文件夹**拖到**快捷方式 `.cmd` 上：结果放在那个文件夹旁边的 `<名>_vidpack`
+- 输入文件夹可以在菜单里换成任意路径：不指定输出时，结果放在它旁边的 `<名>_vidpack`
 
 ## 依赖
 
@@ -82,7 +79,6 @@ py -3 -m vidpack.menu                                   # 菜单（和双击 vid
 | `--redo-changed` | 已完成的文件如果当时的编码设置不同，就重新压（默认跳过） |
 | `--type LOG` | 强制所有文件的类型（识别不了的 Log 素材）；也可以在 `settings.json` 的 `type_rules` 里按文件夹指定 |
 | `--keep-larger` | 压完比原文件大也保留（只警告），覆盖 `settings.json` 的默认值 |
-| `--pause` | 结束后等按任意键再关闭窗口（`.cmd` 用） |
 
 ## 编码参数（app/presets.json）
 
@@ -137,7 +133,7 @@ py -3 -m unittest discover tests
 
 核心引擎（`app/vidpack/core`）和外壳（目前是命令行，以后加 PySide6 GUI）分开：引擎不打印任何东西，进度通过事件回调报告。
 
-原版 PowerShell 脚本 `app/Compress-Videos.ps1`（`app/Run_*.cmd`）和未测试的 Python 改写版 `app/legacy/compress_videos.py` 保留作参考。
+最早的 PowerShell 版脚本 `Compress-Videos.ps1` 已被 vidpack 取代并删除，编码参数已搬进 `app/presets.json`，需要时可以在 git 历史里找到。
 
 ## 许可证
 

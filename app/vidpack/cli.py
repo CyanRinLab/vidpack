@@ -82,7 +82,6 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--settings", type=Path, help="settings.json 路径")
     ap.add_argument("--presets", type=Path, help="presets.json 路径")
     ap.add_argument("--no-color", action="store_true", help="不使用彩色输出")
-    ap.add_argument("--pause", action="store_true", help="结束后等按任意键再关闭窗口（双击 .cmd 用）")
     ap.add_argument("--version", action="version", version=f"vidpack {__version__}")
     return ap
 
@@ -106,30 +105,9 @@ def _prepare_console():
             pass
 
 
-def _wait_for_key():
-    """Keep a double-clicked console window open. Skipped when not attached to a console."""
-    if not (sys.stdin and sys.stdin.isatty() and sys.stdout.isatty()):
-        return
-    print("\n按任意键关闭窗口……", end="", flush=True)
-    try:
-        import msvcrt
-        msvcrt.getch()
-    except ImportError:
-        input()
-    print()
-
-
 def main(argv=None) -> int:
     _prepare_console()
     args = build_parser().parse_args(argv)
-    try:
-        return _main(args)
-    finally:
-        if args.pause:
-            _wait_for_key()
-
-
-def _main(args) -> int:
     console = ConsoleRenderer(color=not args.no_color)
     try:
         settings = load_settings(args.settings)
