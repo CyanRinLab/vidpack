@@ -2,26 +2,30 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from time import monotonic
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import backends, metadata
+from .. import __version__
+from . import backends, metadata, quality
 from .classify import Classification, classify
-from .config import default_paths, load_presets, load_settings
+from .config import default_paths, load_presets, load_settings, logs_dir
 from .events import (ERROR, WARNING, ST_CANCELLED, ST_FAILED, ST_LARGER, ST_OK, ST_SKIPPED, BatchFinished, BatchPlanned,
                      BatchSummary, CancelToken, Event, FileFinished, FileProgress, FileResult, FileStarted,
                      LogEvent, Reporter)
 from .exiftool import ExifTool
 from .filters import FilterChain
-from .manifest import DISCARDED_LARGER, DONE, FAILED, Manifest, write_report
+from .history import ErrorLogSink, History, class_key, gpu_info, iso_band, read_iso, res_class
+from .manifest import DISCARDED_LARGER, DONE, FAILED, Manifest
 from .naming import CaptureTime, capture_time, dedupe, render_name
 from .probe import MediaInfo, ProbeError, ffprobe_json, first_video_stream, probe_file, to_float
-from .tools import NO_WINDOW, Tools, find_tools
+from .tools import NO_WINDOW, Tools, find_tools, run as run_tool
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".mts", ".m2ts", ".mxf", ".wmv", ".webm", ".3gp"}
 CONTAINER_FORMAT = {"mp4": "mp4", "mov": "mov"}
@@ -39,6 +43,12 @@ class JobOptions:
     redo_changed: bool = False
     force_type: Optional[str] = None
     dry_run: bool = False
+    aq: bool = False                      # GPU: spatial+temporal AQ; CPU: stronger AQ. Off in test mode.
+    auto_cq: bool = False                 # search the CQ per video. Off in test mode.
+    target_mean: Optional[float] = None   # None = settings auto_cq.*
+    target_low: Optional[float] = None
+    auto_min_seconds: Optional[float] = None
+    auto_range: Optional[Tuple[int, int]] = None   # None = preset quality - range_below .. + range_above
 
 
 @dataclass
@@ -52,9 +62,17 @@ class Item:
     out_rel: str = ""                    # relative to output dir, posix, with extension
     prev: Optional[dict] = None          # previous manifest entry for this source
     result: Optional[FileResult] = None  # set when the item is already decided (skip / probe error)
-    quality: int = 0                     # final quality value (preset + 4:2:2 bonus + offset)
+    quality: int = 0                     # preset quality + 4:2:2 bonus + offset
     bonus: int = 0
     encoder_label: str = ""              # e.g. "NVENC HEVC CQ 29"
+    q_plan: str = "preset"               # preset | auto | short | hdr
+    start_q: int = 0                     # first trial of the automatic search
+    step: int = 3
+    start_note: str = ""
+    iso: Optional[int] = None
+    class_key: str = ""
+    bpp: Optional[float] = None          # source bits per pixel per frame
+    efficient: str = ""                  # "源已高效" reason when the source would be copied as is
 
 
 @dataclass
@@ -111,31 +129,25 @@ def _fmt_gb(n: int) -> str:
     return f"{n / 2**30:.2f} GB" if abs(n) >= 2**30 else f"{n / 2**20:,.1f} MB"
 
 
+def source_bpp(info: MediaInfo) -> Optional[float]:
+    """Average bits per pixel per frame: video bit rate / width / height / fps.
+    Uses the video stream's bit rate, the container's when the stream has none."""
+    v = info.video
+    rate = to_float(v.get("bit_rate")) or float(info.bit_rate or 0)
+    w, h, fps = to_float(v.get("width")), to_float(v.get("height")), info.fps
+    if not (rate and w and h and fps):
+        return None
+    return rate / (w * h * fps)
+
+
+def _fmt_mmss(sec: float) -> str:
+    s = int(sec)
+    return f"{s // 60}:{s % 60:02d}"
+
+
 def _fmt_time(sec: float) -> str:
     s = int(sec)
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
-
-
-class LogFileSink:
-    """Writes log lines and per-file results to a UTF-8 text file."""
-
-    def __init__(self, path: Path):
-        self.path = path
-        self.fh = open(path, "a", encoding="utf-8")
-
-    def __call__(self, ev: Event):
-        line = None
-        if isinstance(ev, LogEvent):
-            prefix = {"warning": "[警告] ", "error": "[错误] "}.get(ev.level, "")
-            line = prefix + ev.message
-        elif isinstance(ev, FileStarted):
-            line = f"\n[{ev.index}/{ev.total}] {ev.source}\n  -> {ev.output}\n  {ev.description}"
-        if line is not None:
-            self.fh.write(f"{datetime.now():%H:%M:%S} {line}\n")
-            self.fh.flush()
-
-    def close(self):
-        self.fh.close()
 
 
 class BatchRunner:
@@ -150,6 +162,7 @@ class BatchRunner:
         self.cancel = cancel or CancelToken()
         self.filters = filters or FilterChain()
         self.et = ExifTool(self.tools.exiftool)
+        self.history = History(logs_dir(self.settings))
         out_cfg = self.settings.get("output", {})
         self.container = out_cfg.get("container", "mp4").lower()
         if self.container not in CONTAINER_FORMAT:
@@ -203,22 +216,118 @@ class BatchRunner:
         else:
             in_dir, out_dir = self._resolve_dirs()
         self.in_dir, self.out_dir = in_dir, out_dir
-        stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
 
         sink = None
         if not opt.dry_run:
             out_dir.mkdir(parents=True, exist_ok=True)
-            sink = LogFileSink(out_dir / f"vidpack_log_{stamp}.txt")
+            sink = ErrorLogSink(self.history.err_path)      # warnings / errors -> logs/vidpack_errors.log
             self.rep.subscribe(sink)
         try:
-            summary = self._run(in_dir, out_dir, stamp, plan)
+            summary = self._run(in_dir, out_dir, plan)
         finally:
             if sink:
                 self.rep.unsubscribe(sink)
-                sink.close()
         summary.seconds = monotonic() - start
-        summary.log_file = sink.path if sink else None
         return summary
+
+    # ------------------------------------------------------------------ quality decisions
+    def _setup_quality(self, rep):
+        opt, base = self.opt, self.preset["quality"]
+        if opt.test_seconds and (opt.aq or opt.auto_cq):
+            rep.info("快速测试固定用预设参数：AQ 和自动寻找 CQ 已关闭。")
+        self.aq_on = opt.aq and not opt.test_seconds
+        self.auto_on = opt.auto_cq and not opt.test_seconds
+        self.v_template = list(self.preset["args"])
+        if self.aq_on:
+            self.v_template, warn = backends.apply_aq(self.tools, self.v_template)
+            if warn:
+                rep.warning("AQ：" + warn)
+        self.aq_applied = self.v_template != list(self.preset["args"])
+        ac = self.settings.get("auto_cq", {})
+        lo, hi = opt.auto_range or (base - int(ac.get("range_below", 5)), base + int(ac.get("range_above", 7)))
+        self.auto_cfg = {
+            "target_mean": float(opt.target_mean if opt.target_mean is not None else ac.get("target_mean", 95)),
+            "target_low": float(opt.target_low if opt.target_low is not None else ac.get("target_low", 90)),
+            "pct": float(ac.get("low_percentile", 5)),
+            "min_seconds": float(opt.auto_min_seconds if opt.auto_min_seconds is not None
+                                 else ac.get("min_duration_seconds", 120)),
+            "lo": min(lo, hi), "hi": max(lo, hi),
+            "seg": float(ac.get("segment_seconds", 4)), "max_trials": int(ac.get("max_trials", 4)),
+            "scale": int(ac.get("vmaf_scale_height", 1080)) or None, "model": ac.get("vmaf_model", "vmaf_v0.6.1"),
+            "final_check": bool(ac.get("final_check", True)),
+        }
+        c = self.auto_cfg
+        self.settings_key = (f"{self.preset_key} q{base}{opt.quality_offset:+d}" + (" aq" if self.aq_applied else "")
+                             + (f" auto{c['target_mean']:g}/{c['target_low']:g}@{c['lo']}-{c['hi']}"
+                                if self.auto_on else ""))
+        m = re.search(r"(\S+)\s*\{q\}", self.preset["label"])
+        self.q_word = m.group(1) if m else "Q"                 # "CQ" or "CRF"
+        self.enc_name = self.preset["label"].replace("{q}", "").replace(self.q_word, "").strip() \
+            + (" +AQ" if self.aq_applied else "")
+
+    def _label(self, q: int) -> str:
+        return f"{self.enc_name} {self.q_word} {q}"
+
+    def _plan_quality(self, it: Item):
+        """Decide per file: preset quality, or an automatic search (and from where to start it)."""
+        info, cls, c = it.info, it.cls, self.auto_cfg
+        v = info.video
+        it.iso = read_iso(info.exif)
+        it.class_key = class_key(cls.device_name or cls.device_code, it.iso, int(v.get("width") or 0),
+                                 int(v.get("height") or 0), info.fps, cls.type, cls.chroma)
+        it.q_plan = "preset"
+        it.bpp = source_bpp(info)
+        it.efficient = self._efficient(info, it.bpp)
+        if it.efficient and not self.opt.test_seconds:
+            it.q_plan = "copy"
+        elif self.auto_on:
+            if cls.type in ("HDR", "HLG", "DV") or cls.base in ("HDR", "HLG"):
+                it.q_plan = "hdr"
+            elif info.duration < c["min_seconds"]:
+                it.q_plan = "short"
+            else:
+                it.q_plan = "auto"
+                st = self.history.start_point(it.class_key, self.preset_key, self.aq_applied)
+                if st and st.mean_q is not None:
+                    it.start_q = int(round(st.mean_q))
+                    it.step = max(1, min(4, int(round(st.std_q or 0)) + 1))
+                    it.start_note = f"同类 {st.searched} 个平均 {st.mean_q:.1f}±{st.std_q or 0:.1f}"
+                else:
+                    it.start_q, it.step, it.start_note = self.preset["quality"], 3, "预设值"
+                it.start_q = max(c["lo"], min(c["hi"], it.start_q))
+        it.encoder_label = {"auto": f"{self.enc_name} 自动", "copy": "直接复制"}.get(it.q_plan) \
+            or self._label(it.quality)
+
+    def _efficient(self, info: MediaInfo, bpp: Optional[float]) -> str:
+        """Reason text when the source is already HEVC / AV1 at a low bits-per-pixel, else ""."""
+        cfg = self.settings.get("skip_efficient", {})
+        if not cfg.get("enabled", True) or bpp is None:
+            return ""
+        codec = (info.video.get("codec_name") or "").lower()
+        limit = {"hevc": cfg.get("hevc_bpp", 0.05), "av1": cfg.get("av1_bpp", 0.04)}.get(codec)
+        if limit is None or bpp >= float(limit):
+            return ""
+        return f"源已高效（{codec.upper()}，bpp {bpp:.3f} < {float(limit):g}）"
+
+    def describe_q(self, it: Item) -> str:
+        """Quality column of the preview: what this file will be encoded with."""
+        c, w = self.auto_cfg, self.q_word
+        if it.q_plan == "copy":
+            return f"不重压，直接复制原片：{it.efficient}"
+        if it.q_plan == "auto":
+            return f"自动（{w} {c['lo']}～{c['hi']}，起点 {it.start_q}）"
+        extra = []
+        if it.bonus:
+            extra.append(f"{it.cls.chroma} {it.bonus:+d}")
+        if self.opt.quality_offset:
+            extra.append(f"偏移 {self.opt.quality_offset:+d}")
+        if it.q_plan == "short":
+            extra.append("短于阈值，用预设")
+        elif it.q_plan == "hdr":
+            extra.append("HDR 跳过，用预设")
+        if it.efficient:                                  # quick test: only a hint
+            extra.append(f"{it.efficient}，正式运行会直接复制")
+        return f"{w} {it.quality}" + (f"（{'，'.join(extra)}）" if extra else "")
 
     def _quality(self, cls: Classification) -> Tuple[int, int]:
         bonus = self.preset.get("bonus_422", 0) if cls.chroma in ("422", "444") else 0
@@ -229,7 +338,7 @@ class BatchRunner:
         backend, self.preset_key = backends.select_backend(opt.mode, opt.codec, self.tools, self.presets, rep.warning)
         self.backend = backend
         self.preset = self.presets["presets"][self.preset_key]
-        self.settings_key = f"{self.preset_key} q{self.preset['quality']}{opt.quality_offset:+d}"
+        self._setup_quality(rep)
 
         files = scan(in_dir, out_dir)
         manifest = Manifest(out_dir)
@@ -260,7 +369,7 @@ class BatchRunner:
                 it.cls = classify(it.info, self.settings, it.rel, opt.force_type)
                 it.when = capture_time(it.info, it.cls.device_code, self.settings)
                 it.quality, it.bonus = self._quality(it.cls)
-                it.encoder_label = self.preset["label"].format(q=it.quality)
+                self._plan_quality(it)
             except (ProbeError, OSError, ValueError) as e:
                 it.result = FileResult(it.src, it.rel, in_size=it.stat.st_size, status=ST_FAILED,
                                        notes=[f"无法读取：{e}"])
@@ -268,7 +377,7 @@ class BatchRunner:
         self._assign_names([it for it in todo if it.result is None], manifest, out_dir)
         return Plan(in_dir, out_dir, backend.label, self.preset_key, len(files), items, manifest)
 
-    def _run(self, in_dir: Path, out_dir: Path, stamp: str, plan: Optional[Plan]) -> BatchSummary:
+    def _run(self, in_dir: Path, out_dir: Path, plan: Optional[Plan]) -> BatchSummary:
         opt, rep = self.opt, self.rep
         rep.info(f"输入   : {in_dir}")
         rep.info(f"输出   : {out_dir}")
@@ -284,7 +393,12 @@ class BatchRunner:
             for ev in plan.messages:          # shown in the preview; repeat them for the log file
                 rep.emit(ev)
         manifest, items = plan.manifest, plan.items
-        rep.info(f"编码   : {plan.backend_label} / {plan.preset_key}  质量偏移 {opt.quality_offset:+d}"
+        c = self.auto_cfg
+        rep.info(f"编码   : {plan.backend_label} / {plan.preset_key}  "
+                 + (f"自动寻找 {self.q_word}（VMAF 平均 ≥ {c['target_mean']:g}，第{c['pct']:g}百分位 ≥ {c['target_low']:g}，"
+                    f"≥ {c['min_seconds']:g} 秒的 SDR 视频，范围 {c['lo']}～{c['hi']}）" if self.auto_on
+                    else f"基准 {self.q_word} {self.preset['quality']}  质量偏移 {opt.quality_offset:+d}")
+                 + ("  AQ 开" if self.aq_applied else "")
                  + (f"  测试模式：每个文件只压前 {opt.test_seconds} 秒" if opt.test_seconds else ""))
         to_encode = plan.to_encode
         n_skip = len(plan.skipped)
@@ -295,7 +409,7 @@ class BatchRunner:
         if opt.dry_run:
             for it in to_encode:
                 rep.info(f"{it.rel}  ->  {it.out_rel}   [{it.cls.type}, {it.cls.device_code}, "
-                         f"{it.encoder_label}, {it.when.source}: {it.when.iso()}]")
+                         f"{'' if it.q_plan == 'copy' else self.enc_name + ' '}{self.describe_q(it)}, {it.when.source}: {it.when.iso()}]")
                 for n in it.cls.notes:
                     rep.info(f"    {n}")
             return BatchSummary([], 0, out_dir)
@@ -322,9 +436,7 @@ class BatchRunner:
                 rep.warning("已停止，未完成的文件已删除。")
                 break
         results = [it.result for it in items if it.result is not None]
-        report = out_dir / f"vidpack_report_{stamp}.csv"
-        write_report(report, results)
-        summary = BatchSummary(results, 0, out_dir, report_csv=report, cancelled=cancelled,
+        summary = BatchSummary(results, 0, out_dir, history_csv=self.history.csv_path, cancelled=cancelled,
                                input_dir=in_dir, totals=manifest.totals(out_dir), test_mode=bool(opt.test_seconds))
         self._log_summary(summary)
         rep.emit(BatchFinished(summary))
@@ -371,10 +483,13 @@ class BatchRunner:
             else:
                 stem = dedupe(base, names)
             names.add(stem.lower())
-            it.out_rel = f"{d}/{stem}{ext}" if d else f"{stem}{ext}"
+            e = it.src.suffix.lower() if it.q_plan == "copy" else ext     # a copied original keeps its format
+            it.out_rel = f"{d}/{stem}{e}" if d else f"{stem}{e}"
 
     # ------------------------------------------------------------------ one file
     def _encode_one(self, it: Item, idx: int, total: int, manifest: Manifest) -> FileResult:
+        if it.q_plan == "copy":
+            return self._copy_one(it, idx, total, manifest)
         opt, rep, info, cls = self.opt, self.rep, it.info, it.cls
         out_path = self.out_dir / it.out_rel
         tmp_path = out_path.with_name(out_path.stem + ".partial" + out_path.suffix)
@@ -383,20 +498,12 @@ class BatchRunner:
                          hdr_type=cls.type, in_size=it.stat.st_size)
         res.notes += cls.notes
 
-        # ---- video ----
+        # ---- video (the quality value may still change below: automatic search) ----
         q, bonus = it.quality, it.bonus
         gop = max(1, round(info.fps * self.presets.get("gop_seconds", 2)))
-        v_args = [str(a).format(q=q, gop=gop) for a in self.preset["args"]]
-        res.encoder = self.preset["label"].format(q=q)
+        res.encoder = it.encoder_label
         vf = self.filters.build(info, cls)
-
-        color_args: List[str] = []
-        if info.video.get("color_range") in ("pc", "tv"):
-            color_args += ["-color_range", info.video["color_range"]]
-        for key, flag in (("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc"),
-                          ("color_space", "-colorspace")):
-            if info.color(key):
-                color_args += [flag, info.color(key)]
+        color_args = self._color_args(info)
 
         # ---- audio: every track decided on its own ----
         a_cfg = self.presets.get("audio", {})
@@ -427,12 +534,47 @@ class BatchRunner:
                 f"{cls.type}（{cls.device_name or cls.device_code}，{it.when.source} {it.when.iso()}）"
                 f" → {res.encoder}，音频 {', '.join(a_desc) or '无'}")
         rep.emit(FileStarted(idx, total, it.src, out_path, desc))
+        if it.efficient:
+            rep.info(f"  {it.efficient}：正式运行会直接复制原片，快速测试照常压缩")
         for n in cls.notes:
             rep.info(f"  {n}")
         if cls.chroma in ("422", "444"):
-            rep.info(f"  {cls.chroma} 素材 → 4:2:0 10-bit，质量加成 {bonus:+d}")
+            rep.info(f"  {cls.chroma} 素材 → 4:2:0 10-bit" + (f"，质量加成 {bonus:+d}" if it.q_plan != "auto" else
+                                                             "（自动寻找时不用 4:2:2 加成）"))
         if info.is_vfr:
             rep.info("  可变帧率：保留原始时间戳")
+
+        search, seg_starts = None, []
+        if it.q_plan == "auto":
+            try:
+                search, seg_starts = self._search_q(it, gop, color_args)
+                q, bonus = search.q, 0
+                bt = search.best_trial
+                if search.reached:
+                    res.q_note = f"自动，试 {len(search.trials)} 次"
+                    rep.info(f"  → 采用 {self.q_word} {q}（满足目标的最大值，试编码 {len(search.trials)} 次）")
+                else:
+                    res.q_note = "未达目标，用范围下限"
+                    msg = (f"范围内都达不到目标，用 {self.q_word} {q}；试过最好 VMAF {bt.mean:.2f} / "
+                           f"第{self.auto_cfg['pct']:g}百分位 {bt.low:.2f}")
+                    rep.warning("  " + msg)
+                    res.notes.append(msg)
+            except (RuntimeError, OSError, ValueError) as e:
+                search = None
+                res.q_note = "自动寻找失败，用预设"
+                rep.warning(f"  自动寻找 CQ 失败，改用预设 {self.q_word} {q}：{e}")
+                res.notes.append(f"自动寻找失败：{e}")
+        else:
+            res.q_note = {"short": "预设，短于阈值", "hdr": "预设，HDR 跳过"}.get(it.q_plan, "预设")
+            if bonus:
+                res.q_note += f"，{cls.chroma} 加成 {bonus:+d}"
+            if opt.quality_offset:
+                res.q_note += f"，偏移 {opt.quality_offset:+d}"
+        if it.q_plan == "hdr":
+            res.notes.append("HDR 跳过自动寻找")
+        res.quality = q
+        res.encoder = self._label(q)
+        v_args = [str(a).format(q=q, gop=gop) for a in self.v_template]
 
         comment = f"Original filename: {it.src.name}"
         cmd = [self.tools.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-nostats",
@@ -477,6 +619,7 @@ class BatchRunner:
             rep.error(f"  失败：{last}")
             if not opt.test_seconds:
                 manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, FAILED, self.settings_key)
+            self._record(it, res, search, None)
             rep.emit(FileFinished(idx, res))
             return res
 
@@ -493,6 +636,9 @@ class BatchRunner:
 
         # ---- checks ----
         self._verify(it, out_path, expect, res)
+        check = None
+        if search is not None and self.auto_cfg["final_check"] and seg_starts:
+            check = self._final_check(it, out_path, seg_starts[0])
 
         out_size = out_path.stat().st_size
         in_size = it.stat.st_size
@@ -518,8 +664,159 @@ class BatchRunner:
             manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, status, self.settings_key,
                             {"encoder": res.encoder, "type": cls.type, "in_size": in_size,
                              "out_size": out_size if status == DONE else 0})
+        self._record(it, res, search, check)
         rep.emit(FileFinished(idx, res))
         return res
+
+    def _copy_one(self, it: Item, idx: int, total: int, manifest: Manifest) -> FileResult:
+        """Source already efficient: copy it unchanged (no re-encode, no quality loss)."""
+        rep = self.rep
+        out_path = self.out_dir / it.out_rel
+        tmp_path = out_path.with_name(out_path.stem + ".partial" + out_path.suffix)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        res = FileResult(it.src, it.rel, output=out_path, out_name=out_path.name, device=it.cls.device_code,
+                         hdr_type=it.cls.type, in_size=it.stat.st_size, encoder="直接复制",
+                         q_note="源已高效，未重压")
+        rep.emit(FileStarted(idx, total, it.src, out_path, f"{it.efficient} → 直接复制原片，不重压"))
+        t0 = monotonic()
+        try:
+            shutil.copyfile(it.src, tmp_path)
+            os.replace(tmp_path, out_path)
+            metadata.set_file_times(out_path, it.stat)
+        except KeyboardInterrupt:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            raise
+        except OSError as e:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            res.status = ST_FAILED
+            res.notes.append(f"复制失败：{e}")
+            rep.error(f"  复制失败：{e}")
+            manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, FAILED, self.settings_key)
+            self._record(it, res, None, None)
+            rep.emit(FileFinished(idx, res))
+            return res
+        res.seconds = monotonic() - t0
+        res.out_size = out_path.stat().st_size
+        res.notes.append("源已高效，未重压")
+        rep.success(f"  已复制，用时 {_fmt_time(res.seconds)}：{_fmt_mb(res.out_size)}（原片，未重压）")
+        manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, DONE, self.settings_key,
+                        {"encoder": "copy", "type": it.cls.type, "in_size": it.stat.st_size,
+                         "out_size": res.out_size})
+        self._record(it, res, None, None)
+        rep.emit(FileFinished(idx, res))
+        return res
+
+    # ------------------------------------------------------------------ automatic CQ
+    @staticmethod
+    def _color_args(info: MediaInfo) -> List[str]:
+        args: List[str] = []
+        if info.video.get("color_range") in ("pc", "tv"):
+            args += ["-color_range", info.video["color_range"]]
+        for key, flag in (("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc"),
+                          ("color_space", "-colorspace")):
+            if info.color(key):
+                args += [flag, info.color(key)]
+        return args
+
+    def _search_q(self, it: Item, gop: int, color_args: List[str]):
+        """Encode a few sample segments at trial quality values and measure them with VMAF.
+        Returns (SearchResult, segment starts with the busiest first)."""
+        c, info, rep = self.auto_cfg, it.info, self.rep
+        win = c["seg"]
+        windows = quality.complexity_windows(self.tools.ffprobe, it.src, info.video["index"], info.duration, win)
+        starts = quality.pick_segments(windows, info.duration, quality.segment_count(info.duration), win)
+        busy = dict(windows)
+        starts.sort(key=lambda s: -busy.get(s, 0))           # busiest first: used for the final check
+        rep.info(f"  自动寻找 {self.q_word}：{len(starts)} 段样片（{'、'.join(_fmt_mmss(x) for x in sorted(starts))}，"
+                 f"各 {win:g} 秒），范围 {c['lo']}～{c['hi']}，起点 {it.start_q}（{it.start_note}），"
+                 f"目标 VMAF 平均 ≥ {c['target_mean']:g} 且第{c['pct']:g}百分位 ≥ {c['target_low']:g}")
+        vidx = info.video["index"]
+
+        with tempfile.TemporaryDirectory(prefix="vidpack_cq_") as work:
+            def measure(q: int) -> quality.Trial:
+                if self.cancel.cancelled:
+                    raise KeyboardInterrupt
+                t0, frames, size = monotonic(), [], 0
+                v_args = [str(a).format(q=q, gop=gop) for a in self.v_template]
+                for i, st in enumerate(starts):
+                    seg = Path(work) / f"q{q}_{i}.mp4"
+                    cut = ["-ss", f"{st:.3f}", "-t", f"{win:g}"]
+                    cmd = [self.tools.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+                           "-noautorotate", *cut, "-i", str(it.src), "-map", f"0:{vidx}", *v_args, *color_args,
+                           "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-f", "mp4", str(seg)]
+                    r = run_tool(cmd)
+                    if r.returncode != 0 or not seg.exists():
+                        raise RuntimeError("试编码失败：" + (quality.first_error(r.stderr) or f"exit {r.returncode}"))
+                    size += seg.stat().st_size
+                    vm = quality.vmaf(self.tools.ffmpeg, seg, it.src, Path(work), ref_args=cut, model=c["model"],
+                                      scale_height=c["scale"], tag=f"q{q}_{i}")
+                    frames += vm.frames
+                    seg.unlink()
+                if not frames:
+                    raise RuntimeError("VMAF 没有算出任何帧")
+                vr = quality.VmafResult(frames)
+                t = quality.Trial(q, vr.mean, vr.low(c["pct"]), size, monotonic() - t0)
+                ok = t.margin(c["target_mean"], c["target_low"]) >= 0
+                rep.info(f"    试 {self.q_word} {q}：VMAF 平均 {t.mean:.2f} / 第{c['pct']:g}百分位 {t.low:.2f}，"
+                         f"样片 {size / 2**20:.1f} MB，{'达标' if ok else '未达标'}（{t.seconds:.0f} 秒）")
+                return t
+
+            result = quality.interp_search(measure, c["lo"], c["hi"], it.start_q, it.step,
+                                           c["target_mean"], c["target_low"], c["max_trials"])
+        return result, starts
+
+    def _final_check(self, it: Item, out_path: Path, start: float) -> Optional[quality.Trial]:
+        """VMAF of the finished file on the busiest sample segment."""
+        c = self.auto_cfg
+        cut = ["-ss", f"{start:.3f}", "-t", f"{c['seg']:g}"]
+        try:
+            with tempfile.TemporaryDirectory(prefix="vidpack_check_") as work:
+                vm = quality.vmaf(self.tools.ffmpeg, out_path, it.src, Path(work), ref_args=cut, dist_args=cut,
+                                  model=c["model"], scale_height=c["scale"], tag="check")
+        except (RuntimeError, OSError, ValueError) as e:
+            self.rep.warning(f"  最终画质抽检失败：{e}")
+            return None
+        t = quality.Trial(0, vm.mean, vm.low(c["pct"]))
+        self.rep.info(f"  抽检（{_fmt_mmss(start)} 起 {c['seg']:g} 秒，最复杂的一段）：VMAF 平均 {t.mean:.2f} / "
+                      f"第{c['pct']:g}百分位 {t.low:.2f}")
+        return t
+
+    # ------------------------------------------------------------------ history
+    def _record(self, it: Item, res: FileResult, search, check):
+        info, cls, c, opt = it.info, it.cls, self.auto_cfg, self.opt
+        v = info.video
+        w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+        if it.q_plan == "auto":
+            src = "auto" if search and search.reached else "auto_not_reached" if search else "auto_failed"
+        else:
+            src = it.q_plan
+        bt = search.best_trial if search else None
+        gpu, driver = gpu_info()
+        rec = dict(
+            source=it.rel, output=res.out_name, camera=cls.device_name or cls.device_code, iso=it.iso,
+            iso_band=iso_band(it.iso), width=w, height=h, res_class=res_class(w, h), fps=round(info.fps, 3),
+            duration_s=round(info.duration, 3), hdr_type=cls.type, src_codec=v.get("codec_name"),
+            bit_depth=cls.bit_depth, chroma=cls.chroma, src_kbps=info.bit_rate // 1000 if info.bit_rate else None,
+            src_bytes=it.stat.st_size, src_bpp=round(it.bpp, 4) if it.bpp is not None else None,
+            encoder="copy" if it.q_plan == "copy" else backends._encoder_of(self.v_template), preset=self.preset_key,
+            base_q=self.preset["quality"], offset=opt.quality_offset, final_q=res.quality, q_source=src,
+            aq=int(self.aq_applied), auto_cq=int(self.auto_on),
+            target_mean=c["target_mean"] if self.auto_on else None,
+            target_low=c["target_low"] if self.auto_on else None,
+            best_trial_mean=round(bt.mean, 3) if bt else None, best_trial_low=round(bt.low, 3) if bt else None,
+            out_bytes=res.out_size or None, ratio=res.ratio, seconds=round(res.seconds, 1) if res.seconds else None,
+            check_mean=round(check.mean, 3) if check else None, check_low=round(check.low, 3) if check else None,
+            status=res.status, test_seconds=opt.test_seconds or 0, notes="；".join(res.notes),
+            vidpack_version=__version__, ffmpeg_version=self.tools.ffmpeg_version, gpu=gpu, driver=driver,
+            class_key=it.class_key)
+        trials = [dict(q=t.q, vmaf_mean=round(t.mean, 3), vmaf_low=round(t.low, 3), sample_bytes=t.size,
+                       seconds=round(t.seconds, 1)) for t in (search.trials if search else [])]
+        try:
+            self.history.add(rec, trials)
+        except (OSError, Exception) as e:   # sqlite3.Error, a CSV opened in Excel (locked) ...
+            self.rep.warning(f"  记录写入 logs/ 失败（CSV 是否正在用 Excel 打开？）：{e}")
 
     def _ffmpeg_keys(self) -> bool:
         """Should FFmpeg write QuickTime keys (use_metadata_tags)?
@@ -648,9 +945,16 @@ class BatchRunner:
         if n and not s.test_mode:
             rep.info(f"累计：output 里已完成 {n} 个，{_fmt_gb(ain)} → {_fmt_gb(aout)}，"
                      f"共节省 {_fmt_gb(ain - aout)}（{1 - aout / ain:.0%}）")
+        done = [r for r in s.results if r.status in (ST_OK, ST_LARGER) and r.q_note]
+        if done:
+            rep.info("各文件实际质量：")
+            w = max(len(r.out_name) for r in done)
+            for r in done:
+                q = f"{self.q_word} {r.quality}（{r.q_note}）" if r.quality is not None else r.q_note
+                rep.info(f"  {r.out_name.ljust(w)}  {q}  {_fmt_mb(r.in_size)} → {_fmt_mb(r.out_size)}")
         failed = [r.rel_source for r in s.results if r.status == ST_FAILED]
         if failed:
             rep.error("失败：" + "，".join(failed))
         rep.info(f"输出：{s.output_dir}")
-        rep.info(f"清单：{s.report_csv}")
+        rep.info(f"记录：{s.history_csv}")
         rep.info("原文件没有被修改。删除任何东西之前请先检查结果。")

@@ -76,6 +76,8 @@ class FileResult:
     seconds: float = 0.0
     status: str = ST_OK
     notes: List[str] = field(default_factory=list)
+    quality: Optional[int] = None        # quality value actually used (CQ / CRF)
+    q_note: str = ""                     # where it came from: "预设" / "自动，试 3 次" / "HDR 跳过" ...
 
     @property
     def ratio(self) -> Optional[float]:
@@ -87,8 +89,7 @@ class BatchSummary:
     results: List[FileResult]
     seconds: float
     output_dir: Path
-    report_csv: Optional[Path] = None
-    log_file: Optional[Path] = None
+    history_csv: Optional[Path] = None
     cancelled: bool = False
     input_dir: Optional[Path] = None
     totals: tuple = (0, 0, 0)      # all finished outputs in the manifest: (files, source bytes, output bytes)

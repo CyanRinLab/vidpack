@@ -1,14 +1,12 @@
 """Resume manifest (which sources are done) and the per-run CSV report."""
 from __future__ import annotations
 
-import csv
 import json
 import os
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, Optional
 
-from .events import FileResult
 
 MANIFEST_NAME = "vidpack_manifest.json"
 
@@ -99,27 +97,3 @@ class Manifest:
         tmp.write_text(json.dumps({"version": 1, "entries": self.entries}, ensure_ascii=False, indent=1),
                        encoding="utf-8")
         os.replace(tmp, self.path)
-
-
-CSV_HEADER = ["原路径", "新文件名", "来源设备", "HDR类型", "编码器", "原大小(MB)", "新大小(MB)",
-              "压缩率", "耗时(秒)", "状态", "备注"]
-
-
-def _mb(n: int) -> str:
-    return f"{n / 2**20:.1f}" if n else ""
-
-
-def write_report(path: Path, results: Iterable[FileResult]):
-    """UTF-8 with BOM so Excel opens Chinese headers correctly."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow(CSV_HEADER)
-        for r in results:
-            w.writerow([
-                str(r.source), r.out_name, r.device, r.hdr_type, r.encoder,
-                _mb(r.in_size), _mb(r.out_size),
-                f"{r.ratio:.1%}" if r.ratio else "",
-                f"{r.seconds:.1f}" if r.seconds else "",
-                r.status, "；".join(r.notes),
-            ])
