@@ -1,10 +1,11 @@
-"""Interactive menu: arrow keys to move, Enter to confirm, Esc to go back.
+"""Interactive terminal menu: arrow keys to move, Enter to confirm, Esc to go back.
 
-Only a shell. Every choice is turned into the same command-line arguments as
-`py -3 -m vidpack ...`, parsed by cli.build_parser() and handed to the core engine.
+Only a shell. Rows, choices, texts and conditions all come from vidpack/options.py
+(shared with the command line and the GUI); every choice becomes the same command-line
+arguments as `py -3 -m vidpack ...`, parsed by cli.build_parser() and handed to the engine.
 The last choices are remembered in settings.local.json ("menu" section).
 
-Needs questionary (the only third-party package, used by this file alone):
+Needs questionary (used by this file alone):
     py -3 -m pip install -r requirements.txt
 """
 from __future__ import annotations
@@ -16,90 +17,33 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import __version__, cli
+from . import __version__, cli, options
 from .core import backends
 from .core.config import (APP_DIR, ConfigError, default_paths, load_presets, load_settings, logs_dir,
                           update_local_settings)
-from .core.history import MIN_CLASS_SAMPLES, History
 from .core.events import ERROR, WARNING, LogEvent, Reporter
+from .core.history import MIN_CLASS_SAMPLES, History
 from .core.pipeline import BatchRunner, default_output_dir, scan
 from .core.tools import ToolNotFound, find_tools
 
 REQUIREMENTS = APP_DIR / "requirements.txt"
-TEST_SECONDS = 20
+TEST_SECONDS = options.QUICK_TEST_SECONDS
 BACK = "__back__"            # returned by any prompt when Esc is pressed
+CUSTOM = "__custom__"
 TYPE_LABEL = {"SDR": "SDR", "HDR": "HDR10", "HLG": "HLG", "DV": "杜比视界", "LOG": "LOG"}
-
-DEFAULT_STATE: Dict[str, Any] = {
-    "mode": "gpu", "codec": "hevc", "quality_offset": 0, "test_seconds": 0,
-    "discard_larger": False, "redo_changed": False, "input": "", "output": "",
-    "aq": False, "auto_cq": False, "target_mean": 95.0, "target_low": 90.0,
-    "auto_min_minutes": 2.0, "auto_range_rel": [-5, 7],      # search range relative to the preset quality
-}
 
 
 # ---------------------------------------------------------------------- pure helpers (unit-tested)
 def load_state(settings: Dict[str, Any]) -> Dict[str, Any]:
-    state = dict(DEFAULT_STATE)
-    state["discard_larger"] = bool(settings.get("output", {}).get("discard_larger", False))
-    ac = settings.get("auto_cq", {})
-    state["target_mean"] = float(ac.get("target_mean", 95.0))
-    state["target_low"] = float(ac.get("target_low", 90.0))
-    state["auto_min_minutes"] = float(ac.get("min_duration_seconds", 120)) / 60
-    state["auto_range_rel"] = [-int(ac.get("range_below", 5)), int(ac.get("range_above", 7))]
-    saved = settings.get("menu", {})
-    for k, v in saved.items():
-        if k not in state:
-            continue
-        if isinstance(state[k], float) and isinstance(v, (int, float)) and not isinstance(v, bool):
-            state[k] = float(v)
-        elif k == "auto_range_rel":
-            if isinstance(v, list) and len(v) == 2 and all(isinstance(x, int) for x in v):
-                state[k] = sorted(v)
-        elif isinstance(v, type(state[k])):
-            state[k] = v
-    state["mode"] = state["mode"] if state["mode"] in ("gpu", "cpu") else "gpu"
-    state["codec"] = state["codec"] if state["codec"] in ("hevc", "av1") else "hevc"
-    state["quality_offset"] = max(-3, min(3, int(state["quality_offset"])))
-    state["test_seconds"] = TEST_SECONDS if state["test_seconds"] else 0
-    return state
-
-
-def auto_range(state: Dict[str, Any], presets: Dict[str, Any]) -> "tuple[int, int]":
-    """Absolute search range for the current encoder."""
-    base = presets.get("presets", {}).get(f"{state['codec']}-{state['mode']}", {}).get("quality", 29)
-    lo, hi = state["auto_range_rel"]
-    return base + lo, base + hi
+    return options.load_state(settings)
 
 
 def build_argv(state: Dict[str, Any], presets: Optional[Dict[str, Any]] = None) -> List[str]:
-    """Menu state -> the same arguments `py -3 -m vidpack` takes. Quick test = preset parameters only."""
-    argv: List[str] = []
-    if state["input"]:
-        argv.append(state["input"])
-    if state["output"]:
-        argv += ["--output", state["output"]]
-    argv += ["--mode", state["mode"], "--codec", state["codec"]]
-    if state["quality_offset"]:
-        argv.append(f"--quality-offset={state['quality_offset']:+d}")
-    if state["test_seconds"]:
-        argv += ["--test-seconds", str(state["test_seconds"])]
-    argv.append("--discard-larger" if state["discard_larger"] else "--keep-larger")
-    if state["redo_changed"]:
-        argv.append("--redo-changed")
-    if not state["test_seconds"]:
-        if state["aq"]:
-            argv.append("--aq")
-        if state["auto_cq"]:
-            lo, hi = auto_range(state, presets or {})
-            argv += ["--auto-cq", "--target-vmaf", f"{state['target_mean']:g}", "--target-low",
-                     f"{state['target_low']:g}", "--auto-min-seconds", f"{state['auto_min_minutes'] * 60:g}",
-                     "--auto-range", f"{lo}-{hi}"]
-    return argv
+    """Menu state -> the same arguments `py -3 -m vidpack` takes."""
+    return options.to_argv(state, presets or {})
 
 
-def command_line(argv: List[str]) -> str:
-    return "py -3 -m vidpack " + subprocess.list2cmdline(argv)
+command_line = options.command_line
 
 
 def resolve_dirs(state: Dict[str, Any], settings: Dict[str, Any]) -> "tuple[Path, Path]":
@@ -120,6 +64,13 @@ def text_width(s: str) -> int:
 
 def pad(s: str, width: int) -> str:
     return s + " " * max(0, width - text_width(s))
+
+
+def print_table(heads, rows, indent: str = "  "):
+    ws = [max(text_width(h), *(text_width(r[i]) for r in rows)) for i, h in enumerate(heads)]
+    print(indent + "  ".join(pad(h, ws[i]) for i, h in enumerate(heads)))
+    for r in rows:
+        print(indent + "  ".join(pad(c, ws[j]) for j, c in enumerate(r)))
 
 
 def check_encoders(tools, presets) -> Dict[tuple, Optional[str]]:
@@ -182,6 +133,23 @@ class Ui:
         r = self._esc(q).unsafe_ask()
         return r if r == BACK else r.strip().strip('"')
 
+    def numbers(self, message: str, default: str, count: int, lo: float, hi: float):
+        """Ask for `count` numbers separated by spaces, each within lo..hi. Returns a list or BACK."""
+        def parse(text):
+            return [float(x) for x in text.replace(",", " ").replace("～", " ").replace("~", " ").split()]
+
+        def validate(text):
+            try:
+                vals = parse(text)
+            except ValueError:
+                return "请输入数字" + ("，用空格分开" if count > 1 else "")
+            if len(vals) != count:
+                return f"请输入 {count} 个数字"
+            return True if all(lo <= v <= hi for v in vals) else f"数字要在 {lo:g}～{hi:g} 之间"
+        q = self.q.text(message, default=default, validate=validate, qmark="", **self.io)
+        r = self._esc(q).unsafe_ask()
+        return BACK if r in (BACK, None) else parse(r)
+
     def clear(self):
         if self.interactive:
             os.system("cls" if os.name == "nt" else "clear")
@@ -191,20 +159,18 @@ class Ui:
             wait_for_key()
 
 
-# ---------------------------------------------------------------------- the menu
 class Menu:
     def __init__(self, ui: Ui, settings, presets, tools, encoders, save=update_local_settings):
         self.ui, self.settings, self.presets, self.tools = ui, settings, presets, tools
         self.encoders = encoders
         self.state = load_state(settings)
         self._save_fn = save
-        self._fix_codec()
         self.color = ui.interactive
+        self._fix_codec()
 
-    # ---- state
     def save(self):
         try:
-            self._save_fn({"menu": self.state})
+            self._save_fn({"menu": options.remembered(self.state)})
         except (OSError, ConfigError) as e:
             print(f"（没能保存设置：{e}）")
 
@@ -221,116 +187,13 @@ class Menu:
                     st["mode"], st["codec"] = mode, codec
                     return
 
-    def preset(self, mode=None, codec=None) -> dict:
-        key = f"{codec or self.state['codec']}-{mode or self.state['mode']}"
-        return self.presets["presets"].get(key, {})
+    def ctx(self, state=None) -> Dict[str, Any]:
+        st = self.state if state is None else state
+        return options.context(st, self.presets, resolve_dirs(st, self.settings))
 
-    # ---- labels
-    def label_mode(self) -> str:
-        return "GPU（NVIDIA NVENC）" if self.state["mode"] == "gpu" else "CPU（x265 / SVT-AV1）"
-
-    def label_codec(self) -> str:
-        return "HEVC（H.265）" if self.state["codec"] == "hevc" else "AV1"
-
-    def q_word(self) -> str:
-        return "CQ" if self.state["mode"] == "gpu" else "CRF"
-
-    def label_quality(self) -> str:
-        p, off, w = self.preset(), self.state["quality_offset"], self.q_word()
-        if not p:
-            return f"偏移 {off:+d}"
-        if self.auto_active():
-            return f"自动寻找（预设 {w} {p['quality']} 只用于短视频和 HDR；寻找时不用偏移和 4:2:2 加成）"
-        base, bonus = p["quality"], p.get("bonus_422", 0)
-        return (f"基准 {w} {base}，偏移 {off:+d}，实际 {w} {base + off}"
-                + (f"（4:2:2 素材 {base + off + bonus}）" if bonus else ""))
-
-    def auto_active(self) -> bool:
-        return self.state["auto_cq"] and not self.state["test_seconds"]
-
-    def label_aq(self) -> str:
-        if self.state["mode"] == "gpu":
-            v = "开（spatial + temporal AQ）" if self.state["aq"] else "关"
-        else:
-            v = "加强（x265 aq-mode=3 / SVT-AV1 variance boost）" if self.state["aq"] else "默认（x265 / SVT-AV1 自带的 AQ）"
-        return v + ("（快速测试时不用）" if self.state["test_seconds"] and self.state["aq"] else "")
-
-    def label_auto(self) -> str:
-        if not self.state["auto_cq"]:
-            return f"关（用预设 {self.q_word()}）"
-        lo, hi = auto_range(self.state, self.presets)
-        st = self.state
-        return (f"开：VMAF ≥ {st['target_mean']:g}，第5百分位 ≥ {st['target_low']:g}，"
-                f"≥ {st['auto_min_minutes']:g} 分钟，{self.q_word()} {lo}～{hi}"
-                + ("（快速测试时不用）" if st["test_seconds"] else ""))
-
-    def label_dirs(self) -> "tuple[str, str]":
-        in_dir, out_dir = resolve_dirs(self.state, self.settings)
-        li = f"{in_dir}" + ("" if self.state["input"] else "（默认 input/）")
-        lo = f"{out_dir}" + ("" if self.state["output"] else "（默认）")
-        return li, lo
-
-    # ---- top level: 快速开始 / 定制 / 退出
-    def run(self) -> int:
-        last = "quick"
-        while True:
-            self.ui.clear()
-            self._header()
-            Choice = self.ui.q.Choice
-            choices = [Choice("▶ 快速开始 — 默认设置：input/ → output/，GPU HEVC，预设 CQ（不开 AQ 和自动寻找）",
-                              value="quick"),
-                       Choice("  定制 — 编码方式、质量、AQ、自动寻找 CQ、文件夹……", value="custom"),
-                       Choice("  查看各类素材统计", value="stats"),
-                       Choice("  退出", value="exit")]
-            pick = self.ui.select("vidpack", choices, default=last, esc_hint="退出")
-            if pick in (BACK, "exit", None):
-                return 0
-            last = pick
-            if pick == "quick":
-                quick = load_state({})
-                quick["discard_larger"] = bool(self.settings.get("output", {}).get("discard_larger", False))
-                self._fix_codec(quick)
-                if self.start(quick) == "exit":
-                    return 0
-            elif pick == "custom":
-                if self.custom() == "exit":
-                    return 0
-            else:
-                self.show_stats()
-
-    def custom(self) -> Optional[str]:
-        last = "start"
-        while True:
-            self.ui.clear()
-            self._header()
-            li, lo = self.label_dirs()
-            rows = [
-                ("mode", "编码方式", self.label_mode()),
-                ("codec", "编码格式", self.label_codec()),
-                ("quality", "质量", self.label_quality()),
-                ("offset", "质量偏移", f"{self.state['quality_offset']:+d}"
-                 + ("（自动寻找时不用）" if self.auto_active() else "（越小越清晰、体积越大）")),
-                ("aq", "自适应量化 AQ", self.label_aq()),
-                ("auto", "自动寻找 CQ", self.label_auto()),
-                ("test", "快速测试", f"只压前 {TEST_SECONDS} 秒（固定用预设参数）" if self.state["test_seconds"] else "关"),
-                ("larger", "压完比原文件大时", "丢弃" if self.state["discard_larger"] else "保留并警告"),
-                ("redo", "改了设置后已完成的文件", "重压" if self.state["redo_changed"] else "跳过"),
-                ("input", "输入文件夹", li),
-                ("output", "输出文件夹", lo),
-            ]
-            w = max(text_width(r[1]) for r in rows) + 2
-            Choice, Sep = self.ui.q.Choice, self.ui.q.Separator
-            choices = [Choice(pad(t, w) + v, value=k) for k, t, v in rows]
-            choices += [Sep(" "), Choice("▶ 开始压缩", value="start"), Choice("  返回上一级", value="back")]
-            pick = self.ui.select("定制", choices, default=last, esc_hint="返回上一级")
-            if pick in (BACK, "back", None):
-                return None
-            last = pick
-            if pick == "start":
-                if self.start() == "exit":
-                    return "exit"
-            else:
-                getattr(self, f"edit_{pick}")()
+    def summary(self, state=None) -> str:
+        st = self.state if state is None else state
+        return options.text(options.SUMMARY, st, self.ctx(st))
 
     def _header(self):
         in_dir, _ = resolve_dirs(self.state, self.settings)
@@ -341,197 +204,221 @@ class Menu:
             found = "无法读取"
         print(f"vidpack {__version__}  ·  输入文件夹里：{found}\n")
 
-    # ---- editors (Esc in any of them = back without change)
-    def _set(self, key, value):
-        if value != BACK and value is not None:
-            self.state[key] = value
-            self.save()
-
-    def edit_mode(self):
-        Choice = self.ui.q.Choice
-
-        def reason(mode):
-            if self.usable(mode, "hevc") or self.usable(mode, "av1"):
-                return None
-            return "不可用：" + (self.encoders.get((mode, "hevc")) or "")
-        choices = [Choice("GPU（NVIDIA NVENC）— 快", value="gpu", disabled=reason("gpu")),
-                   Choice("CPU（x265 / SVT-AV1）— 体积最小，但慢很多", value="cpu", disabled=reason("cpu"))]
-        self._set("mode", self.ui.select("编码方式", choices, default=self.state["mode"]))
-        before = self.state["codec"]
-        self._fix_codec()
-        if self.state["codec"] != before:
-            self.save()
-
-    def edit_codec(self):
-        Choice, mode = self.ui.q.Choice, self.state["mode"]
-
-        def reason(codec):
-            err = self.encoders.get((mode, codec))
-            return None if err is None else f"不可用：{err}"
-        choices = [Choice("HEVC（H.265）— 兼容性好，几乎所有设备都能播", value="hevc", disabled=reason("hevc")),
-                   Choice("AV1 — 体积更小，较新的设备才能播放", value="av1", disabled=reason("av1"))]
-        self._set("codec", self.ui.select(f"编码格式（{self.label_mode()}）", choices, default=self.state["codec"]))
-
-    def edit_quality(self):
-        self.edit_offset()
-
-    def edit_aq(self):
-        Choice = self.ui.q.Choice
-        if self.state["mode"] == "gpu":
-            choices = [Choice("关（默认）", value=False),
-                       Choice("开 — NVENC spatial + temporal AQ：细节和暗部分配更多码率（显卡不支持会自动去掉）",
-                              value=True)]
-        else:
-            choices = [Choice("默认 — x265 / SVT-AV1 自带的 AQ，参数不变", value=False),
-                       Choice("加强 — x265 aq-mode=3、SVT-AV1 enable-variance-boost=1（不支持会自动去掉）",
-                              value=True)]
-        self._set("aq", self.ui.select("自适应量化 AQ（快速测试时固定不用）", choices, default=self.state["aq"]))
-
-    def edit_auto(self):
-        Choice = self.ui.q.Choice
-        last = "toggle"
+    # ---- top level
+    def run(self) -> int:
+        last = "quick"
         while True:
-            st, w = self.state, self.q_word()
-            lo, hi = auto_range(st, self.presets)
-            choices = [Choice(f"开关：{'开' if st['auto_cq'] else '关'}", value="toggle")]
-            if st["auto_cq"]:
-                choices += [
-                    Choice(f"画质目标：VMAF 平均 ≥ {st['target_mean']:g}，第5百分位帧 ≥ {st['target_low']:g}",
-                           value="target"),
-                    Choice(f"长度阈值：{st['auto_min_minutes']:g} 分钟（更短的视频直接用预设 {w}）", value="minlen"),
-                    Choice(f"搜索范围：{w} {lo}～{hi}", value="range")]
-            choices += [Choice("返回", value="back")]
-            print("\n自动寻找 CQ：按场景和时间抽 3～5 段样片，2～4 次试编码找出满足画质目标的最大 CQ。"
-                  "\nHDR（HLG / PQ / 杜比视界）直接用预设；寻找时不用质量偏移和 4:2:2 加成。"
-                  + ("\nCPU 模式试编码很慢，每个视频可能要多花 10 分钟以上。" if st["mode"] == "cpu" else ""))
-            pick = self.ui.select("自动寻找 CQ", choices, default=last)
+            self.ui.clear()
+            self._header()
+            Choice = self.ui.q.Choice
+            choices = [
+                Choice("▶ 快速开始 — 默认设置，预览后开始", value="quick"),
+                Choice(f"▶ 按上次设置开始 — {self.summary()}", value="last"),
+                Choice(f"  快速测试 — 每个文件只压前 {TEST_SECONDS} 秒，固定用预设参数", value="test"),
+                Choice("  定制 — 编码、质量、AQ、自动寻找 CQ、高级", value="custom"),
+                Choice("  查看各类素材统计", value="stats"),
+                Choice("  处理记录", value="history"),
+                Choice("  退出", value="exit")]
+            pick = self.ui.select("vidpack", choices, default=last, esc_hint="退出")
+            if pick in (BACK, "exit", None):
+                return 0
+            last = pick
+            if pick in ("quick", "last", "test"):
+                if self.start(self.run_state(pick)) == "exit":
+                    return 0
+            elif pick == "custom":
+                if self.custom() == "exit":
+                    return 0
+            elif pick == "stats":
+                self.show_stats()
+            else:
+                self.show_history()
+
+    def run_state(self, kind: str) -> Dict[str, Any]:
+        """quick = defaults; last = the remembered choices; test = remembered choices, first 20 s."""
+        if kind == "quick":
+            st = options.defaults(self.settings)
+            self._fix_codec(st)
+            return st
+        return dict(self.state, test_seconds=TEST_SECONDS if kind == "test" else 0)
+
+    # ---- 定制
+    def custom(self) -> Optional[str]:
+        last = "start"
+        while True:
+            self.ui.clear()
+            self._header()
+            print(f"当前：{self.summary()}\n")
+            ctx = self.ctx()
+            rows = []
+            for g in options.GROUPS:
+                if g.get("submenu"):
+                    rows.append((f"group:{g['key']}", g["label"] + " ▸", options.text(g.get("summary", ""), self.state, ctx)))
+                else:
+                    rows += [(f"opt:{o['key']}", o["label"], options.value_text(o, self.state, ctx))
+                             for o in options.menu_options(g["key"], self.state)]
+            w = max(text_width(r[1]) for r in rows) + 2
+            Choice, Sep = self.ui.q.Choice, self.ui.q.Separator
+            choices = [Choice("▶ 开始压缩", value="start")]
+            choices += [Choice(pad(t, w) + v, value=k) for k, t, v in rows]
+            choices += [Sep(" "), Choice("  恢复默认", value="reset"), Choice("  返回", value="back")]
+            pick = self.ui.select("定制", choices, default=last, esc_hint="返回")
+            if pick in (BACK, "back", None):
+                return None
+            last = pick
+            if pick == "start":
+                if self.start(dict(self.state, test_seconds=0)) == "exit":
+                    return "exit"
+            elif pick == "reset":
+                self.reset()
+            elif pick.startswith("group:"):
+                self.group_menu(pick[6:])
+            else:
+                self.edit(options.BY_KEY[pick[4:]])
+
+    def group_menu(self, key: str):
+        g = next(x for x in options.GROUPS if x["key"] == key)
+        last = None
+        while True:
+            self.ui.clear()
+            ctx = self.ctx()
+            print(f"{g['label']}\n")
+            hint = options.text(g.get("help", ""), self.state, ctx)
+            if hint:
+                print(hint + "\n")
+            opts = options.menu_options(key, self.state)
+            w = max(text_width(o["label"]) for o in opts) + 2
+            Choice = self.ui.q.Choice
+            choices = [Choice(pad(o["label"], w) + options.value_text(o, self.state, ctx), value=o["key"])
+                       for o in opts] + [Choice("返回", value="back")]
+            pick = self.ui.select(g["label"], choices, default=last or opts[0]["key"])
             if pick in (BACK, "back", None):
                 return
             last = pick
-            if pick == "toggle":
-                self._set("auto_cq", not st["auto_cq"])
-            elif pick == "target":
-                opts = [((95.0, 90.0), "VMAF 平均 ≥ 95，第5百分位 ≥ 90（默认）"),
-                        ((93.0, 88.0), "≥ 93 / ≥ 88 — 更省空间"),
-                        ((97.0, 93.0), "≥ 97 / ≥ 93 — 更高画质")]
-                ch = [Choice(t, value=v) for v, t in opts] + [Choice("自定义……", value="custom")]
-                cur = (st["target_mean"], st["target_low"])
-                r = self.ui.select("画质目标", ch, default=cur if cur in [v for v, _ in opts] else "custom")
-                if r == "custom":
-                    r = self._ask_pair("输入 VMAF 平均目标和第5百分位目标，例如 95 90：", cur, 50, 100)
-                if r not in (BACK, None):
-                    self.state["target_mean"], self.state["target_low"] = float(r[0]), float(r[1])
-                    self.save()
-            elif pick == "minlen":
-                ch = [Choice(f"{m:g} 分钟" + ("（默认）" if m == 2 else "") if m else "0 — 所有 SDR 视频都寻找",
-                             value=float(m)) for m in (0, 1, 2, 3, 5, 10)]
-                self._set("auto_min_minutes", self.ui.select("长度阈值", ch, default=st["auto_min_minutes"]))
-            elif pick == "range":
-                base = self.preset().get("quality", 29)
-                opts = [([-5, 7], "（默认）"), ([-7, 9], "— 更宽"), ([-3, 5], "— 更窄")]
-                ch = [Choice(f"{w} {base + a}～{base + b} {t}", value=v) for (v, t) in opts for a, b in [v]]
-                ch += [Choice("自定义……", value="custom")]
-                r = self.ui.select(f"搜索范围（预设 {w} {base}）", ch,
-                                   default=st["auto_range_rel"] if st["auto_range_rel"] in [v for v, _ in opts] else "custom")
-                if r == "custom":
-                    r = self._ask_pair(f"输入范围下限和上限，例如 {base - 5} {base + 7}：", (lo, hi), 1, 63)
-                    r = [int(r[0]) - base, int(r[1]) - base] if r not in (BACK, None) else r
-                if r not in (BACK, None):
-                    self._set("auto_range_rel", sorted(int(x) for x in r))
+            self.edit(options.BY_KEY[pick])
 
-    def _ask_pair(self, message: str, current, lo: float, hi: float):
-        def validate(text):
-            try:
-                a, b = (float(x) for x in text.replace(",", " ").replace("～", " ").replace("-", " ").split())
-            except ValueError:
-                return "请输入两个数字，用空格分开"
-            return True if lo <= a <= hi and lo <= b <= hi else f"数字要在 {lo:g}～{hi:g} 之间"
-        q = self.ui.q.text(message, default=f"{current[0]:g} {current[1]:g}", validate=validate, qmark="",
-                           **self.ui.io)
-        r = self.ui._esc(q).unsafe_ask()
-        if r in (BACK, None):
+    def reset(self):
+        Choice = self.ui.q.Choice
+        pick = self.ui.select("把定制里的所有设置恢复成默认值？",
+                              [Choice("恢复默认", value="yes"), Choice("取消", value="no")], default="no")
+        if pick == "yes":
+            self.state = options.defaults(self.settings)
+            self._fix_codec()
+            self.save()
+
+    # ---- one generic editor for every option
+    def edit(self, opt: Dict[str, Any]):
+        ctx, st = self.ctx(), self.state
+        title = opt["label"]
+        hint = options.text(opt.get("help", ""), st, ctx)
+        if opt["type"] == "dir":
+            return self._edit_dir(opt, ctx)
+        Choice = self.ui.q.Choice
+        choices = []
+        for c in options.choices_for(opt, st, ctx):
+            label = c["label"] + (f" — {c['help']}" if c["help"] else "")
+            choices.append(Choice(label, value=c["value"], disabled=self._disabled(opt, c["value"])))
+        if opt.get("custom"):
+            choices.append(Choice("自定义……", value=CUSTOM))
+        cur = st[opt["key"]]
+        known = [c.value for c in choices]
+        pick = self.ui.select(title + (f"（{hint}）" if hint else ""), choices,
+                              default=cur if cur in known else (CUSTOM if opt.get("custom") else None))
+        if pick == CUSTOM:
+            pick = self._ask_custom(opt, ctx)
+        if pick in (BACK, None):
+            return
+        st[opt["key"]] = pick
+        if opt["key"] == "mode":
+            self._fix_codec()
+        self.save()
+
+    def _disabled(self, opt: Dict[str, Any], value) -> Optional[str]:
+        if opt.get("check") != "encoder":
+            return None
+        if opt["key"] == "mode":
+            if self.usable(value, "hevc") or self.usable(value, "av1"):
+                return None
+            return "不可用：" + (self.encoders.get((value, "hevc")) or "")
+        err = self.encoders.get((self.state["mode"], value))
+        return None if err is None else f"不可用：{err}"
+
+    def _ask_custom(self, opt: Dict[str, Any], ctx):
+        c, st = opt["custom"], self.state
+        if opt["type"] == "qrange":
+            lo, hi = ctx["lo"], ctx["hi"]
+            msg = f"输入 {ctx['q_word']} 范围的下限和上限，例如 {ctx['base'] - 5} {ctx['base'] + 7}："
+            r = self.ui.numbers(msg, f"{lo} {hi}", 2, c["min"], c["max"])
+            return r if r == BACK else sorted([int(r[0]) - ctx["base"], int(r[1]) - ctx["base"]])
+        scale = c.get("scale", 1)
+        unit = c.get("unit", "")
+        r = self.ui.numbers(f"输入{opt['label']}（{c['min']:g}～{c['max']:g}{unit}）：",
+                            f"{st[opt['key']] / scale:g}", 1, c["min"], c["max"])
+        if r == BACK:
             return BACK
-        a, b = (float(x) for x in r.replace(",", " ").replace("～", " ").replace("-", " ").split())
-        return (a, b)
+        v = r[0] * scale
+        return int(v) if opt.get("int") else float(v)
 
+    def _edit_dir(self, opt: Dict[str, Any], ctx):
+        Choice, key = self.ui.q.Choice, opt["key"]
+        default_label = "默认：" + options.text(opt.get("empty_label", ""), dict(self.state, **{key: ""}), ctx)
+        choices = [Choice(default_label, value="default"), Choice("输入其他路径……", value="custom")]
+        pick = self.ui.select(opt["label"], choices, default="custom" if self.state[key] else "default")
+        if pick == "default":
+            self.state[key] = ""
+            self.save()
+        elif pick == "custom":
+            p = self.ui.path(f"{opt['label']}（可以粘贴路径，Tab 补全，Esc 返回）：", default=self.state[key],
+                             must_exist=opt.get("must_exist", True))
+            if p not in (BACK, None):
+                self.state[key] = str(Path(p).resolve()) if p else ""
+                self.save()
+
+    # ---- statistics and history
     def show_stats(self):
         self.ui.clear()
-        stats = History(logs_dir(self.settings)).class_stats()
+        h = History(logs_dir(self.settings))
+        stats = h.class_stats()
         print("各类素材统计（来自 logs/vidpack_history.sqlite，测试运行和失败的不算）\n")
         if not stats:
             print("  还没有记录。压缩过视频后这里会按类别汇总。")
         else:
             heads = ("素材类别（相机 | ISO | 分辨率 | 帧率 | 类型 | 色度）", "预设", "AQ", "文件", "已寻找",
                      "平均最佳 CQ", "平均压缩率")
-            rows = []
-            for st in stats:
-                mq = f"{st.mean_q:.1f} ± {st.std_q:.1f}" if st.mean_q is not None else "—"
-                rows.append((st.class_key, st.preset, "开" if st.aq else "关", str(st.files), str(st.searched), mq,
-                             f"{st.mean_ratio:.0%}" if st.mean_ratio else "—"))
-            ws = [max(text_width(h), *(text_width(r[i]) for r in rows)) for i, h in enumerate(heads)]
-            print("  " + "  ".join(pad(h, ws[i]) for i, h in enumerate(heads)))
-            for r in rows:
-                print("  " + "  ".join(pad(c, ws[j]) for j, c in enumerate(r)))
-            ready = [st for st in stats if st.searched >= MIN_CLASS_SAMPLES and st.mean_q is not None]
+            rows = [(s.class_key, s.preset, "开" if s.aq else "关", str(s.files), str(s.searched),
+                     f"{s.mean_q:.1f} ± {s.std_q:.1f}" if s.mean_q is not None else "—",
+                     f"{s.mean_ratio:.0%}" if s.mean_ratio else "—") for s in stats]
+            print_table(heads, rows)
+            ready = [s for s in h.class_merged() if s.searched >= MIN_CLASS_SAMPLES and s.mean_q is not None]
             print()
             if ready:
-                print("建议（只是建议，不会自动修改 presets.json）：")
-                for st in ready:
-                    print(f"  {st.class_key} / {st.preset}：自动寻找会从 {round(st.mean_q)} 开始试；"
-                          f"如果这类素材很多，可以考虑把预设改成 {round(st.mean_q)}")
+                print("建议（按素材类别合并 AQ 开 / 关计算；只是建议，不会自动修改 presets.json）：")
+                for s in ready:
+                    print(f"  {s.class_key} / {s.preset}：自动寻找过 {s.searched} 个，平均最佳 {s.mean_q:.1f}。"
+                          f"自动寻找会从 {round(s.mean_q)} 开始试；这类素材很多的话，可以考虑把预设改成 {round(s.mean_q)}")
             else:
-                print(f"某一类自动寻找过 {MIN_CLASS_SAMPLES} 个以上视频后，会用它的平均最佳 CQ 作为起点，并在这里给出建议。")
+                print(f"某一类素材自动寻找过 {MIN_CLASS_SAMPLES} 个以上视频后（AQ 开 / 关合并计算），"
+                      "会用它的平均最佳 CQ 作为起点，并在这里给出建议。")
         self.ui.select("", [self.ui.q.Choice("返回", value="back")])
 
-    def edit_offset(self):
-        Choice, p = self.ui.q.Choice, self.preset()
-        choices = []
-        for off in range(-3, 4):
-            q = p["label"].format(q=p["quality"] + off) if p else ""
-            note = {-3: "最清晰，体积最大", 0: "默认", 3: "最省空间，画质最低"}.get(off, "")
-            choices.append(Choice(f"{off:+d}   {pad(q, 18)}{note}", value=off))
-        self._set("quality_offset", self.ui.select("质量偏移：越小越清晰、体积越大", choices,
-                                                   default=self.state["quality_offset"]))
-
-    def edit_test(self):
-        Choice = self.ui.q.Choice
-        choices = [Choice("关 — 完整压缩", value=0),
-                   Choice(f"只压前 {TEST_SECONDS} 秒 — 先看效果（文件名带 _test{TEST_SECONDS}s，不算完成）",
-                          value=TEST_SECONDS)]
-        self._set("test_seconds", self.ui.select("快速测试", choices, default=self.state["test_seconds"]))
-
-    def edit_larger(self):
-        Choice = self.ui.q.Choice
-        choices = [Choice("保留并警告", value=False),
-                   Choice("丢弃 — 删除这个输出，记下来以后不再压（原文件不动）", value=True)]
-        self._set("discard_larger", self.ui.select("压完比原文件大时", choices,
-                                                   default=self.state["discard_larger"]))
-
-    def edit_redo(self):
-        Choice = self.ui.q.Choice
-        choices = [Choice("跳过 — 已完成的文件不再压", value=False),
-                   Choice("重压 — 当时的编码设置和现在不同的，重新压", value=True)]
-        self._set("redo_changed", self.ui.select("改了设置后，之前已完成的文件", choices,
-                                                 default=self.state["redo_changed"]))
-
-    def _edit_dir(self, key: str, title: str, default_label: str, must_exist: bool):
-        Choice = self.ui.q.Choice
-        choices = [Choice(default_label, value="default"), Choice("输入其他路径……", value="custom")]
-        pick = self.ui.select(title, choices, default="custom" if self.state[key] else "default")
-        if pick == "default":
-            self._set(key, "")
-        elif pick == "custom":
-            p = self.ui.path(f"{title}（可以粘贴路径，Tab 补全，Esc 返回）：", default=self.state[key],
-                             must_exist=must_exist)
-            if p not in (BACK, None):
-                self._set(key, str(Path(p).resolve()) if p else "")
-
-    def edit_input(self):
-        self._edit_dir("input", "输入文件夹", "默认：项目里的 input/", must_exist=True)
-
-    def edit_output(self):
-        self._edit_dir("output", "输出文件夹",
-                       "默认：input/ → output/；其他输入文件夹 → 它旁边的 <名>_vidpack", must_exist=False)
+    def show_history(self, limit: int = 30):
+        self.ui.clear()
+        h = History(logs_dir(self.settings))
+        rows = h.rows()[-limit:][::-1]
+        print(f"处理记录（最近 {limit} 条，最新的在上面；完整记录：{h.csv_path}）\n")
+        if not rows:
+            print("  还没有记录。")
+        else:
+            heads = ("处理时间", "原文件", "输出文件", "质量", "压缩率", "状态")
+            src = {"auto": "自动", "preset": "预设", "short": "预设，短", "hdr": "预设，HDR", "copy": "复制"}
+            table = []
+            for r in rows:
+                q = "—" if r.get("q_source") == "copy" else f"{r.get('final_q')}（{src.get(r.get('q_source'), r.get('q_source') or '')}）"
+                table.append((str(r.get("processed_at") or "")[:16], r.get("source") or "", r.get("output") or "",
+                              q, f"{r['ratio']:.0%}" if r.get("ratio") else "—",
+                              (r.get("status") or "") + ("（测试）" if r.get("test_seconds") else "")))
+            print_table(heads, table)
+        self.ui.select("", [self.ui.q.Choice("返回", value="back")])
 
     # ---- preview -> run -> after
     def start(self, state=None) -> Optional[str]:
@@ -599,9 +486,13 @@ class Menu:
             qdesc = (f"自动寻找 {runner.q_word}：VMAF 平均 ≥ {c['target_mean']:g}，第{c['pct']:g}百分位 ≥ "
                      f"{c['target_low']:g}，≥ {c['min_seconds'] / 60:g} 分钟，范围 {c['lo']}～{c['hi']}")
         else:
-            qdesc = f"质量偏移 {state['quality_offset']:+d}"
+            ctx = self.ctx(state)
+            qdesc = f"基准 {ctx['q_word']} {ctx['base']}，偏移 {ctx['offset']:+d} → 实际 {ctx['q_word']} {ctx['actual']}"
         aq = "   AQ 开" if runner is not None and runner.aq_applied else ""
+        eff = options.effective(state)
+        ectx = self.ctx(eff)
         print(f"  编码  {plan.backend_label} / {plan.preset_key}   {qdesc}{aq}{extra}")
+        print(f"  处理  压完更大时{ectx['larger_short']}，源已高效时{ectx['efficient_short']}")
         print(f"  视频  共 {plan.total} 个：要压 {len(todo)} 个，跳过 {len(skipped)} 个"
               + (f"，无法读取 {len(failed)} 个" if failed else ""))
         for ev in plan.messages:

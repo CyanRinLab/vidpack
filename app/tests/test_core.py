@@ -141,23 +141,25 @@ class TestMenu(unittest.TestCase):
 
     def test_menu_choices_become_cli_options(self):
         from vidpack import cli, menu
-        st = menu.load_state({"menu": {"mode": "cpu", "codec": "av1", "quality_offset": -2, "test_seconds": 20,
-                                       "discard_larger": True, "redo_changed": True,
+        st = menu.load_state({"menu": {"mode": "cpu", "codec": "av1", "quality_offset": -2,
+                                       "larger": "discard", "efficient": "encode", "redo_changed": True,
                                        "input": "X:/clips", "output": "X:/out"}})
         opts = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st)))
-        self.assertEqual((opts.mode, opts.codec, opts.quality_offset, opts.test_seconds),
-                         ("cpu", "av1", -2, 20))
-        self.assertEqual((opts.discard_larger, opts.redo_changed), (True, True))
+        self.assertEqual((opts.mode, opts.codec, opts.quality_offset, opts.test_seconds), ("cpu", "av1", -2, 0))
+        self.assertEqual((opts.larger, opts.efficient, opts.redo_changed), ("discard", "encode", True))
         self.assertEqual((opts.input_dir, opts.output_dir), (Path("X:/clips"), Path("X:/out")))
         default = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(menu.load_state({}))))
-        self.assertEqual((default.input_dir, default.output_dir, default.discard_larger), (None, None, False))
+        self.assertEqual((default.input_dir, default.output_dir, default.larger, default.efficient),
+                         (None, None, "copy", "copy"))
 
     def test_bad_saved_state_falls_back(self):
         from vidpack import menu
-        st = menu.load_state({"menu": {"mode": "tpu", "quality_offset": 9, "test_seconds": 5, "input": 3},
-                              "output": {"discard_larger": True}})
-        self.assertEqual((st["mode"], st["quality_offset"], st["test_seconds"], st["input"]), ("gpu", 3, 20, ""))
-        self.assertTrue(st["discard_larger"])         # settings.json default when never saved
+        st = menu.load_state({"menu": {"mode": "tpu", "quality_offset": 9, "test_seconds": 5, "input": 3,
+                                       "larger": "maybe", "auto_range_rel": [7, -5]},
+                              "output": {"larger": "keep"}, "skip_efficient": {"enabled": False}})
+        self.assertEqual((st["mode"], st["quality_offset"], st["test_seconds"], st["input"]), ("gpu", 0, 0, ""))
+        self.assertEqual((st["larger"], st["efficient"]), ("keep", "encode"))   # settings.json defaults
+        self.assertEqual(st["auto_range_rel"], [-5, 7])                         # saved pair is sorted
 
     def test_unavailable_codec_is_avoided(self):
         from vidpack import menu
@@ -183,6 +185,77 @@ class TestMenu(unittest.TestCase):
             data = json.loads(local.read_text(encoding="utf-8"))
             self.assertEqual(data, {"tools": {"ffmpeg_dir": "X:/ff"}, "menu": {"mode": "cpu", "codec": "av1"}})
             self.assertEqual(load_settings(shared)["menu"]["codec"], "av1")
+
+
+class TestOptions(unittest.TestCase):
+    """The option table is plain data and drives CLI, menu and GUI the same way."""
+
+    def test_table_is_data_only(self):
+        import json
+        from vidpack import options
+        json.dumps({"options": options.OPTIONS, "groups": options.GROUPS, "summary": options.SUMMARY})  # no code
+        keys = set(options.BY_KEY)
+        self.assertEqual(len(keys), len(options.OPTIONS))
+        groups = {g["key"] for g in options.GROUPS}
+
+        def cond_keys(x):
+            if isinstance(x, dict):
+                for k, v in x.items():
+                    if k in ("if", "show_if"):
+                        yield from (c.lstrip("!") for c in v)
+                    elif k == "by":
+                        yield v
+                    else:
+                        yield from cond_keys(v)
+            elif isinstance(x, list):
+                for v in x:
+                    yield from cond_keys(v)
+        for k in cond_keys([options.OPTIONS, options.GROUPS, options.SUMMARY]):
+            self.assertIn(k, keys)
+        for o in options.OPTIONS:
+            self.assertTrue(o.get("group") in groups or o.get("menu") is False, o["key"])
+            self.assertTrue(options.valid(o, o["default"]), o["key"])
+
+    def test_texts_follow_mode_and_conditions(self):
+        from vidpack import options
+        from vidpack.core.config import load_presets
+        presets = load_presets()
+        st = options.defaults({})
+        aq = options.BY_KEY["aq"]
+        labels = lambda s: [c["label"] for c in options.choices_for(aq, s, options.context(s, presets))]
+        self.assertEqual(labels(st), ["关", "开"])
+        self.assertEqual(labels(dict(st, mode="cpu")), ["默认", "加强"])
+        q = options.BY_KEY["quality_offset"]
+        self.assertEqual(options.value_text(q, st, options.context(st, presets)),
+                         "基准 CQ 29，偏移 +0 → 实际 CQ 29（4:2:2 素材 28）")
+        on = dict(st, auto_cq=True)
+        self.assertTrue(options.value_text(q, on, options.context(on, presets)).endswith("（自动寻找时不用）"))
+        self.assertEqual([o["key"] for o in options.menu_options("auto", st)], ["auto_cq"])
+        self.assertEqual(len(options.menu_options("auto", on)), 5)
+        rng = options.BY_KEY["auto_range_rel"]
+        cpu = dict(on, mode="cpu")
+        self.assertEqual(options.value_text(rng, cpu, options.context(cpu, presets)), "CRF 21～33")
+        self.assertEqual(options.describe(st, presets), "GPU HEVC · 实际 CQ 29 · AQ 关 · 自动寻找 关")
+
+    def test_quick_test_and_cli_aliases(self):
+        from vidpack import cli, options
+        from vidpack.core.config import load_presets
+        st = dict(options.defaults({}), aq=True, auto_cq=True, test_seconds=20)
+        argv = options.to_argv(st, load_presets())
+        self.assertNotIn("--aq", argv)
+        self.assertNotIn("--auto-cq", argv)
+        self.assertNotIn("--target-vmaf", argv)
+        p = cli.build_parser()
+        self.assertEqual(cli.options_from_args(p.parse_args(["--discard-larger"])).larger, "discard")
+        self.assertEqual(cli.options_from_args(p.parse_args(["--keep-larger"])).larger, "keep")
+        self.assertIsNone(cli.options_from_args(p.parse_args([])).larger)       # engine reads settings.json
+        self.assertEqual(cli.options_from_args(p.parse_args(["--auto-range", "36-24"])).auto_range, (24, 36))
+
+    def test_engine_defaults_for_larger(self):
+        from vidpack.core.pipeline import larger_default
+        self.assertEqual(larger_default({}), "copy")
+        self.assertEqual(larger_default({"output": {"discard_larger": True}}), "discard")   # older settings
+        self.assertEqual(larger_default({"output": {"larger": "keep", "discard_larger": True}}), "keep")
 
 
 class TestAutoCQ(unittest.TestCase):
@@ -265,7 +338,7 @@ class TestAutoCQ(unittest.TestCase):
             st = h.start_point(ck, "hevc-gpu", False)
             self.assertEqual((st.files, st.searched), (6, 5))
             self.assertAlmostEqual(st.mean_q, (30 + 31 + 30 + 31 + 31) / 5)
-            self.assertIsNone(h.start_point(ck, "hevc-gpu", True))                   # AQ on is another class
+            self.assertEqual(h.start_point(ck, "hevc-gpu", True).searched, 5)       # AQ pooled per class
             self.assertIsNone(h.start_point(ck, "av1-gpu", False))
             with open(h.csv_path, encoding="utf-8-sig", newline="") as fh:
                 csv_rows = list(_csv.reader(fh))
@@ -295,7 +368,7 @@ class TestAutoCQ(unittest.TestCase):
         self.assertIn("AV1", rule(info("av1", 15000)))
         self.assertEqual(rule(info("av1", 22000)), "")                              # 0.044 >= 0.04
         self.assertEqual(rule(info("h264", 5000)), "")                              # only HEVC / AV1
-        r.settings["skip_efficient"]["enabled"] = False
+        r.efficient_mode = "encode"                                                  # --efficient encode
         self.assertEqual(rule(info("hevc", 5000)), "")
 
     def test_aq_param_append(self):
@@ -309,7 +382,7 @@ class TestAutoCQ(unittest.TestCase):
         from vidpack.core.config import load_presets
         presets = load_presets()
         st = menu.load_state({})
-        st.update(aq=True, auto_cq=True, target_mean=96.0, target_low=91.0, auto_min_minutes=3.0)
+        st.update(aq=True, auto_cq=True, target_mean=96.0, target_low=91.0, auto_min_seconds=180.0)
         o = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st, presets)))
         self.assertEqual((o.aq, o.auto_cq, o.target_mean, o.target_low, o.auto_min_seconds, o.auto_range),
                          (True, True, 96.0, 91.0, 180.0, (24, 36)))

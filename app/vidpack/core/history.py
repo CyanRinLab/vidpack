@@ -110,7 +110,7 @@ def gpu_info() -> Tuple[str, str]:
 class ClassStats:
     class_key: str
     preset: str
-    aq: int
+    aq: int                # 0 / 1; -1 = AQ on and off pooled
     files: int             # all finished records of this class
     searched: int          # records whose CQ came from a successful search
     mean_q: Optional[float]
@@ -186,28 +186,39 @@ class History:
         finally:
             con.close()
 
-    def class_stats(self) -> List[ClassStats]:
-        """Per (class, preset, AQ): file count, mean / spread of the best CQ found by search,
-        mean compression ratio. Test runs and failures are left out."""
-        groups: Dict[Tuple[str, str, int], List[Dict[str, Any]]] = {}
-        for r in self.rows():
-            if r.get("test_seconds") or r.get("status") not in ("成功", "比原文件大"):
-                continue
-            groups.setdefault((r["class_key"], r["preset"], int(r.get("aq") or 0)), []).append(r)
-        out = []
-        for (ck, preset, aq), rs in sorted(groups.items()):
-            qs = [r["final_q"] for r in rs if r.get("q_source") == "auto"]
-            ratios = [r["ratio"] for r in rs if r.get("ratio") and r.get("q_source") != "copy"]
-            mean = sum(qs) / len(qs) if qs else None
-            std = math.sqrt(sum((q - mean) ** 2 for q in qs) / len(qs)) if qs else None
-            out.append(ClassStats(ck, preset, aq, len(rs), len(qs), mean, std,
-                                  sum(ratios) / len(ratios) if ratios else None))
-        return out
+    def _finished(self) -> List[Dict[str, Any]]:
+        return [r for r in self.rows()
+                if not r.get("test_seconds") and r.get("status") in ("成功", "比原文件大")]
 
-    def start_point(self, ck: str, preset: str, aq: bool) -> Optional[ClassStats]:
-        """Stats of this class once it has MIN_CLASS_SAMPLES searched results, else None."""
-        for s in self.class_stats():
-            if s.class_key == ck and s.preset == preset and s.aq == int(aq) and s.searched >= MIN_CLASS_SAMPLES:
+    @staticmethod
+    def _stats(key: Tuple, rs: List[Dict[str, Any]]) -> "ClassStats":
+        qs = [r["final_q"] for r in rs if r.get("q_source") == "auto"]
+        ratios = [r["ratio"] for r in rs if r.get("ratio") and r.get("q_source") != "copy"]
+        mean = sum(qs) / len(qs) if qs else None
+        std = math.sqrt(sum((q - mean) ** 2 for q in qs) / len(qs)) if qs else None
+        ck, preset, aq = key
+        return ClassStats(ck, preset, aq, len(rs), len(qs), mean, std,
+                          sum(ratios) / len(ratios) if ratios else None)
+
+    def class_stats(self) -> List["ClassStats"]:
+        """Fine cells: per (class, preset, AQ). Test runs and failures are left out."""
+        groups: Dict[Tuple[str, str, int], List[Dict[str, Any]]] = {}
+        for r in self._finished():
+            groups.setdefault((r["class_key"], r["preset"], int(r.get("aq") or 0)), []).append(r)
+        return [self._stats(k, rs) for k, rs in sorted(groups.items())]
+
+    def class_merged(self) -> List["ClassStats"]:
+        """Per material class and preset, AQ on and off pooled (aq = -1). Used for suggestions and
+        for the auto CQ start point. Presets stay apart: CQ / CRF values of different encoders differ."""
+        groups: Dict[Tuple[str, str, int], List[Dict[str, Any]]] = {}
+        for r in self._finished():
+            groups.setdefault((r["class_key"], r["preset"], -1), []).append(r)
+        return [self._stats(k, rs) for k, rs in sorted(groups.items())]
+
+    def start_point(self, ck: str, preset: str, aq: bool = False) -> Optional["ClassStats"]:
+        """Merged stats of this class once it has MIN_CLASS_SAMPLES searched results, else None."""
+        for s in self.class_merged():
+            if s.class_key == ck and s.preset == preset and s.searched >= MIN_CLASS_SAMPLES:
                 return s
         return None
 
