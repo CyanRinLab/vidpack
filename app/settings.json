@@ -14,10 +14,10 @@
   },
 
   "output": {
-    "_comment": "When an input folder IS given without --output, the output goes next to it: <input folder name> + folder_suffix. container: mp4 or mov.",
+    "_comment": "When an input folder IS given without --output, the output goes next to it: <input folder name> + folder_suffix. container: mp4 or mov. larger = what to do when the encode is not smaller than the source: copy (copy the original instead, keeping its extension), keep (keep the encode and warn), discard (delete it and remember not to encode it again).",
     "folder_suffix": "_vidpack",
     "container": "mp4",
-    "discard_larger": false
+    "larger": "copy"
   },
 
   "naming": {
@@ -90,7 +90,7 @@
   },
 
   "skip_efficient": {
-    "_comment": "Copy the source unchanged (no re-encode) when it is already HEVC / AV1 and its bits per pixel (video bit rate / width / height / fps) is below these limits. Recorded as 源已高效，未重压. Quick test only shows a hint. enabled: false = always re-encode.",
+    "_comment": "Copy the source unchanged (no re-encode) when it is already HEVC / AV1 and its bits per pixel (video bit rate / width / height / fps) is below these limits. Recorded as 源已高效，未重压. Quick test only shows a hint. enabled: default for the menu / --efficient (true = copy, false = encode as usual).",
     "enabled": true,
     "hevc_bpp": 0.05,
     "av1_bpp": 0.04

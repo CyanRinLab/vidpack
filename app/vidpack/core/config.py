@@ -30,7 +30,7 @@ PROJECT_DIR = project_dir()
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "tools": {"ffmpeg_dir": "", "exiftool_path": ""},
     "paths": {"default_input": "input", "default_output": "output"},
-    "output": {"folder_suffix": "_vidpack", "container": "mp4", "discard_larger": False},
+    "output": {"folder_suffix": "_vidpack", "container": "mp4"},
     "naming": {
         "template": "{date}_{time}_{src}_{type}",
         "date_format": "%y%m%d",

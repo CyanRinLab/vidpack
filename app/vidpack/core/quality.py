@@ -62,7 +62,7 @@ class VmafResult:
 
 def vmaf(ffmpeg: str, dist: Path, ref: Path, workdir: Path, *, ref_args: Sequence[str] = (),
          dist_args: Sequence[str] = (), model: str = DEFAULT_MODEL, threads: int = 0,
-         scale_height: Optional[int] = None, tag: str = "", use_cuda: bool = True) -> VmafResult:
+         scale_height: Optional[int] = None, tag: str = "", use_cuda: bool = True, cancel=None) -> VmafResult:
     """Per-frame VMAF of `dist` against `ref`.
 
     ref_args / dist_args go before each -i (e.g. ["-ss", "12", "-t", "4"] to compare a segment
@@ -87,7 +87,7 @@ def vmaf(ffmpeg: str, dist: Path, ref: Path, workdir: Path, *, ref_args: Sequenc
         if "hwupload_cuda" in graph:
             cmd += ["-init_hw_device", "cuda"]
         cmd += [*inputs, "-lavfi", graph, "-f", "null", "-"]
-        r = run(cmd, cwd=str(workdir))  # relative log path: avoids escaping "C:" in the filter string
+        r = run(cmd, cancel=cancel, cwd=str(workdir))  # relative log path: avoids escaping "C:" in the filter string
         if r.returncode == 0:
             break
     if r.returncode != 0:
@@ -221,10 +221,10 @@ def _cross_from_two(trials: Dict[int, Trial], tm: float, tl: float) -> Optional[
 
 # ---------------------------------------------------------------------- sample segments
 def complexity_windows(ffprobe: str, path: Path, stream_index: int, duration: float,
-                       window: float) -> List[Tuple[float, int]]:
+                       window: float, cancel=None) -> List[Tuple[float, int]]:
     """(start second, compressed bytes) of every `window`-second span, from packet sizes only
     (no decoding). More bytes at the same source settings = more detail / motion."""
-    r = run([ffprobe, "-v", "error", "-select_streams", str(stream_index), "-show_entries",
+    r = run(cancel=cancel, cmd=[ffprobe, "-v", "error", "-select_streams", str(stream_index), "-show_entries",
              "packet=pts_time,dts_time,size", "-of", "csv=p=0", str(path)], timeout=600)
     per_sec: Dict[int, int] = {}
     for line in (r.stdout or "").splitlines():

@@ -8,9 +8,9 @@ import subprocess
 import tempfile
 import threading
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import monotonic
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .. import __version__
 from . import backends, metadata, quality
@@ -25,7 +25,7 @@ from .history import ErrorLogSink, History, class_key, gpu_info, iso_band, read_
 from .manifest import DISCARDED_LARGER, DONE, FAILED, Manifest
 from .naming import CaptureTime, capture_time, dedupe, render_name
 from .probe import MediaInfo, ProbeError, ffprobe_json, first_video_stream, probe_file, to_float
-from .tools import NO_WINDOW, Tools, find_tools, run as run_tool
+from .tools import NO_WINDOW, Tools, find_tools, run as run_tool, Cancelled
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".mts", ".m2ts", ".mxf", ".wmv", ".webm", ".3gp"}
 CONTAINER_FORMAT = {"mp4": "mp4", "mov": "mov"}
@@ -39,7 +39,8 @@ class JobOptions:
     codec: str = "hevc"                  # hevc | av1
     quality_offset: int = 0
     test_seconds: int = 0
-    discard_larger: Optional[bool] = None   # None = settings.json
+    larger: Optional[str] = None          # output not smaller: copy (the source) | keep | discard; None = settings
+    efficient: Optional[str] = None       # source already efficient HEVC/AV1: copy | encode; None = settings
     redo_changed: bool = False
     force_type: Optional[str] = None
     dry_run: bool = False
@@ -129,6 +130,18 @@ def _fmt_gb(n: int) -> str:
     return f"{n / 2**30:.2f} GB" if abs(n) >= 2**30 else f"{n / 2**20:,.1f} MB"
 
 
+LARGER_CHOICES = ("copy", "keep", "discard")
+EFFICIENT_CHOICES = ("copy", "encode")
+
+
+def larger_default(settings: Dict[str, Any]) -> str:
+    """settings.json output.larger; the older output.discard_larger: true still means discard."""
+    out = settings.get("output", {})
+    if out.get("larger"):
+        return str(out["larger"])
+    return "discard" if out.get("discard_larger") else "copy"
+
+
 def source_bpp(info: MediaInfo) -> Optional[float]:
     """Average bits per pixel per frame: video bit rate / width / height / fps.
     Uses the video stream's bit rate, the container's when the stream has none."""
@@ -167,8 +180,13 @@ class BatchRunner:
         self.container = out_cfg.get("container", "mp4").lower()
         if self.container not in CONTAINER_FORMAT:
             raise ValueError(f"settings.json output.container 只能是 mp4 或 mov，现在是 {self.container}")
-        self.discard_larger = out_cfg.get("discard_larger", False) if options.discard_larger is None \
-            else options.discard_larger
+        self.larger = options.larger or larger_default(self.settings)
+        if self.larger not in LARGER_CHOICES:
+            raise ValueError(f"压完更大时的处理只能是 {' / '.join(LARGER_CHOICES)}，现在是 {self.larger}")
+        eff_cfg = self.settings.get("skip_efficient", {})
+        self.efficient_mode = options.efficient or ("copy" if eff_cfg.get("enabled", True) else "encode")
+        if self.efficient_mode not in EFFICIENT_CHOICES:
+            raise ValueError(f"源已高效时的处理只能是 {' / '.join(EFFICIENT_CHOICES)}，现在是 {self.efficient_mode}")
         self._proc: Optional[subprocess.Popen] = None
 
     # ------------------------------------------------------------------ run
@@ -301,7 +319,7 @@ class BatchRunner:
     def _efficient(self, info: MediaInfo, bpp: Optional[float]) -> str:
         """Reason text when the source is already HEVC / AV1 at a low bits-per-pixel, else ""."""
         cfg = self.settings.get("skip_efficient", {})
-        if not cfg.get("enabled", True) or bpp is None:
+        if self.efficient_mode != "copy" or bpp is None:
             return ""
         codec = (info.video.get("codec_name") or "").lower()
         limit = {"hevc": cfg.get("hevc_bpp", 0.05), "av1": cfg.get("av1_bpp", 0.04)}.get(codec)
@@ -652,11 +670,38 @@ class BatchRunner:
         status = DONE
         if out_size >= in_size:
             res.status = ST_LARGER
-            if self.discard_larger and not opt.test_seconds:
+            if opt.test_seconds:
+                hint = {"copy": "正式运行会改为复制原片", "discard": "正式运行会丢弃这个输出",
+                        "keep": "正式运行会保留并警告"}[self.larger]
+                res.notes.append(f"输出不比原文件小，{hint}")
+                rep.warning(f"  输出不比原文件小，{hint}。")
+            elif self.larger == "discard":
                 out_path.unlink()
-                res.notes.append("比原文件大，已丢弃（--discard-larger）")
-                rep.warning("  输出不比原文件小，已删除（--discard-larger），下次不会再压它。")
+                res.notes.append("比原文件大，已丢弃")
+                rep.warning("  输出不比原文件小，已删除，下次不会再压它。")
                 status = DISCARDED_LARGER
+            elif self.larger == "copy":
+                enc_size = out_size
+                new_rel = PurePosixPath(it.out_rel).with_suffix(it.src.suffix.lower()).as_posix()
+                new_path = self.out_dir / new_rel
+                try:
+                    out_path.unlink()
+                    self._copy_source(it, new_path)
+                except OSError as e:
+                    res.status = ST_FAILED
+                    res.notes.append(f"压完更大，复制原片失败：{e}")
+                    rep.error(f"  压完更大，复制原片失败：{e}")
+                    manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, FAILED,
+                                    self.settings_key)
+                    self._record(it, res, search, check)
+                    rep.emit(FileFinished(idx, res))
+                    return res
+                it.out_rel, out_path = new_rel, new_path
+                res.output, res.out_name = new_path, new_path.name
+                out_size = res.out_size = new_path.stat().st_size
+                res.encoder, res.q_note = "直接复制", f"压完更大（{_fmt_mb(enc_size)}），已复制原片"
+                res.notes.append(f"压完 {_fmt_mb(enc_size)} 不比原文件小，已改为复制原片")
+                rep.warning(f"  压完 {_fmt_mb(enc_size)} 不比原文件小，已改为复制原片：{new_path.name}")
             else:
                 res.notes.append("输出不比原文件小，保留原文件可能更好")
                 rep.warning("  输出不比原文件小，保留原文件可能更好。")
@@ -668,28 +713,31 @@ class BatchRunner:
         rep.emit(FileFinished(idx, res))
         return res
 
+    def _copy_source(self, it: Item, out_path: Path):
+        """Copy the original unchanged to out_path (through a .partial name), keeping its file times."""
+        tmp_path = out_path.with_name(out_path.stem + ".partial" + out_path.suffix)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copyfile(it.src, tmp_path)
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            raise
+        metadata.set_file_times(out_path, it.stat)
+
     def _copy_one(self, it: Item, idx: int, total: int, manifest: Manifest) -> FileResult:
         """Source already efficient: copy it unchanged (no re-encode, no quality loss)."""
         rep = self.rep
         out_path = self.out_dir / it.out_rel
-        tmp_path = out_path.with_name(out_path.stem + ".partial" + out_path.suffix)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
         res = FileResult(it.src, it.rel, output=out_path, out_name=out_path.name, device=it.cls.device_code,
                          hdr_type=it.cls.type, in_size=it.stat.st_size, encoder="直接复制",
                          q_note="源已高效，未重压")
         rep.emit(FileStarted(idx, total, it.src, out_path, f"{it.efficient} → 直接复制原片，不重压"))
         t0 = monotonic()
         try:
-            shutil.copyfile(it.src, tmp_path)
-            os.replace(tmp_path, out_path)
-            metadata.set_file_times(out_path, it.stat)
-        except KeyboardInterrupt:
-            if tmp_path.exists():
-                tmp_path.unlink()
-            raise
+            self._copy_source(it, out_path)
         except OSError as e:
-            if tmp_path.exists():
-                tmp_path.unlink()
             res.status = ST_FAILED
             res.notes.append(f"复制失败：{e}")
             rep.error(f"  复制失败：{e}")
@@ -725,7 +773,8 @@ class BatchRunner:
         Returns (SearchResult, segment starts with the busiest first)."""
         c, info, rep = self.auto_cfg, it.info, self.rep
         win = c["seg"]
-        windows = quality.complexity_windows(self.tools.ffprobe, it.src, info.video["index"], info.duration, win)
+        windows = quality.complexity_windows(self.tools.ffprobe, it.src, info.video["index"], info.duration, win,
+                                             cancel=self.cancel)
         starts = quality.pick_segments(windows, info.duration, quality.segment_count(info.duration), win)
         busy = dict(windows)
         starts.sort(key=lambda s: -busy.get(s, 0))           # busiest first: used for the final check
@@ -746,12 +795,12 @@ class BatchRunner:
                     cmd = [self.tools.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
                            "-noautorotate", *cut, "-i", str(it.src), "-map", f"0:{vidx}", *v_args, *color_args,
                            "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-f", "mp4", str(seg)]
-                    r = run_tool(cmd)
+                    r = run_tool(cmd, cancel=self.cancel)
                     if r.returncode != 0 or not seg.exists():
                         raise RuntimeError("试编码失败：" + (quality.first_error(r.stderr) or f"exit {r.returncode}"))
                     size += seg.stat().st_size
                     vm = quality.vmaf(self.tools.ffmpeg, seg, it.src, Path(work), ref_args=cut, model=c["model"],
-                                      scale_height=c["scale"], tag=f"q{q}_{i}")
+                                      scale_height=c["scale"], tag=f"q{q}_{i}", cancel=self.cancel)
                     frames += vm.frames
                     seg.unlink()
                 if not frames:
@@ -774,7 +823,10 @@ class BatchRunner:
         try:
             with tempfile.TemporaryDirectory(prefix="vidpack_check_") as work:
                 vm = quality.vmaf(self.tools.ffmpeg, out_path, it.src, Path(work), ref_args=cut, dist_args=cut,
-                                  model=c["model"], scale_height=c["scale"], tag="check")
+                                  model=c["model"], scale_height=c["scale"], tag="check", cancel=self.cancel)
+        except Cancelled:
+            self.rep.info("  已停止：跳过画质抽检（这个文件已经压完，保留）")
+            return None
         except (RuntimeError, OSError, ValueError) as e:
             self.rep.warning(f"  最终画质抽检失败：{e}")
             return None

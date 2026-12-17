@@ -1,0 +1,507 @@
+"""Every user-facing option, defined once, as data.
+
+The command line (argparse), the terminal menu, the GUI and the remembered choices
+(settings.local.json "menu") are all built from OPTIONS and GROUPS below.
+Standard library only.
+
+Adding an option = one entry in OPTIONS + reading its JobOptions field ("job") in the engine.
+
+Data conventions (no per-option Python code):
+  text      A text field is one of
+              "plain text {placeholder}"                 placeholders come from context()
+              {"by": "mode", "gpu": "...", "cpu": "..."}  pick by the value of a state key
+              [{"if": cond, "text": ...}, ..., {"text": ...}]   first case whose condition holds
+  cond      {"key": value} or {"key": [value, ...]}; every key must match.
+            A key written "!key" must NOT match.
+  show_if   cond: the option only applies (shown, passed to the engine) when it holds.
+  notes     [{"if": cond, "text": "..."}]: remarks shown after the value.
+  default   the value; "default_from" reads settings.json instead ("section.key"),
+            optionally through "default_map" (settings value -> option value) or "default_sign".
+  cli       {"flag": "--x"} | {"positional": True}; "switch": True for on/off flags;
+            "always": True to always write it in the equivalent command;
+            "aliases": [{"flag": "--old", "value": v}] for older flag names.
+  types     choice   one of "choices" ([{"value", "label", "help"}])
+            qoffset  integer offset to the preset quality, choices built from min..max
+            number   float/int with "suggest" values and an optional "custom" entry
+            qrange   [lo, hi] relative to the preset quality; shown and passed as absolute values
+            dir      folder path; "" = the default folder
+"""
+from __future__ import annotations
+
+import copy
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+QUICK_TEST_SECONDS = 20
+
+GROUPS: List[Dict[str, Any]] = [
+    {"key": "encode", "label": "编码"},
+    {"key": "quality", "label": "质量"},
+    {"key": "auto", "label": "自动寻找 CQ", "submenu": True,
+     "summary": [{"if": {"auto_cq": False}, "text": "关（用预设 {q_word}）"},
+                 {"text": "开：VMAF ≥ {target_mean:g}，第5百分位 ≥ {target_low:g}，≥ {auto_min}，{q_word} {lo}～{hi}"}],
+     "help": "按场景和时间抽 3～5 段样片，2～4 次试编码找出满足画质目标的最大 {q_word}。"
+             "HDR（HLG / PQ / 杜比视界）和短视频直接用预设；寻找时不用质量偏移和 4:2:2 加成。"},
+    {"key": "advanced", "label": "高级", "submenu": True,
+     "summary": "压完更大时{larger_short} · 源已高效时{efficient_short} · 已完成的{redo_short}",
+     "help": "文件处理方式和输入、输出文件夹。"},
+]
+
+# One-line description of the current settings (top of the custom menu, GUI header).
+SUMMARY = [
+    {"if": {"auto_cq": True}, "text": "{mode_short} {codec_short} · 自动寻找 {q_word} {lo}～{hi} · AQ {aq_short}"},
+    {"text": "{mode_short} {codec_short} · 实际 {q_word} {actual} · AQ {aq_short} · 自动寻找 关"},
+]
+
+OPTIONS: List[Dict[str, Any]] = [
+    # ---------------------------------------------------------------- 编码
+    {"key": "mode", "group": "encode", "label": "编码方式", "type": "choice", "default": "gpu",
+     "check": "encoder",
+     "choices": [{"value": "gpu", "label": "GPU（NVIDIA NVENC）", "short": "GPU", "help": "快"},
+                 {"value": "cpu", "label": "CPU（x265 / SVT-AV1）", "short": "CPU", "help": "体积最小，但慢很多"}],
+     "cli": {"flag": "--mode", "always": True},
+     "cli_help": "gpu = NVENC，快（默认）；cpu = x265/SVT-AV1，体积最小但很慢",
+     "job": "mode"},
+    {"key": "codec", "group": "encode", "label": "编码格式", "type": "choice", "default": "hevc",
+     "check": "encoder",
+     "choices": [{"value": "hevc", "label": "HEVC（H.265）", "short": "HEVC", "help": "兼容性好，几乎所有设备都能播"},
+                 {"value": "av1", "label": "AV1", "short": "AV1", "help": "体积更小，较新的设备才能播放"}],
+     "cli": {"flag": "--codec", "always": True},
+     "cli_help": "默认 hevc；av1 需要较新的设备播放",
+     "job": "codec"},
+
+    # ---------------------------------------------------------------- 质量
+    {"key": "quality_offset", "group": "quality", "label": "质量", "type": "qoffset", "default": 0,
+     "min": -3, "max": 3,
+     "choice_label": "{value:+d}   {q_word} {q}",
+     "choice_help": {"-3": "最清晰，体积最大", "0": "默认", "3": "最省空间，画质最低"},
+     "summary": "基准 {q_word} {base}，偏移 {offset:+d} → 实际 {q_word} {actual}{q422}",
+     "notes": [{"if": {"auto_cq": True}, "text": "自动寻找时不用"}],
+     "help": "偏移越小越清晰、体积越大。",
+     "cli": {"flag": "--quality-offset", "metavar": "N"}, "cli_help": "+ = 更小/质量更低，- = 更大/质量更高",
+     "job": "quality_offset"},
+    {"key": "aq", "group": "quality", "label": "自适应量化 AQ", "type": "choice", "default": False,
+     "off_in_test": True,
+     "choices": [{"value": False, "label": {"by": "mode", "gpu": "关", "cpu": "默认"},
+                  "help": {"by": "mode", "gpu": "不开 AQ（默认）", "cpu": "x265 / SVT-AV1 自带的 AQ，参数不变"}},
+                 {"value": True, "label": {"by": "mode", "gpu": "开", "cpu": "加强"},
+                  "help": {"by": "mode", "gpu": "NVENC spatial + temporal AQ：细节和暗部分配更多码率",
+                           "cpu": "x265 aq-mode=3、SVT-AV1 enable-variance-boost=1"}}],
+     "help": "当前 FFmpeg 或显卡不支持时会自动去掉并提示。快速测试时固定不用。",
+     "cli": {"flag": "--aq", "switch": True},
+     "cli_help": "自适应量化：GPU 开 spatial+temporal AQ，CPU 用加强的 AQ（默认关；快速测试时固定关）",
+     "job": "aq"},
+
+    # ---------------------------------------------------------------- 自动寻找 CQ
+    {"key": "auto_cq", "group": "auto", "label": "开关", "type": "choice", "default": False,
+     "off_in_test": True,
+     "choices": [{"value": False, "label": "关", "help": "用预设 {q_word}"},
+                 {"value": True, "label": "开", "help": "每个视频按画质目标找 {q_word}"}],
+     "help": {"by": "mode", "gpu": "", "cpu": "CPU 模式试编码很慢，每个视频可能要多花 10 分钟以上。"},
+     "cli": {"flag": "--auto-cq", "switch": True},
+     "cli_help": "按画质目标为每个视频自动寻找 CQ（默认关；快速测试时固定关）",
+     "job": "auto_cq"},
+    {"key": "target_mean", "group": "auto", "label": "VMAF 平均目标", "type": "number", "default": 95.0,
+     "default_from": "auto_cq.target_mean", "show_if": {"auto_cq": True},
+     "suggest": [{"value": 93.0, "label": "93 — 更省空间"}, {"value": 95.0, "label": "95"},
+                 {"value": 97.0, "label": "97 — 更高画质"}],
+     "custom": {"min": 50, "max": 100, "unit": ""},
+     "cli": {"flag": "--target-vmaf", "metavar": "N"}, "cli_help": "自动寻找：VMAF 平均目标（默认 95）",
+     "job": "target_mean"},
+    {"key": "target_low", "group": "auto", "label": "第 5 百分位帧目标", "type": "number", "default": 90.0,
+     "default_from": "auto_cq.target_low", "show_if": {"auto_cq": True},
+     "suggest": [{"value": 88.0, "label": "88 — 更省空间"}, {"value": 90.0, "label": "90"},
+                 {"value": 93.0, "label": "93 — 更高画质"}],
+     "custom": {"min": 50, "max": 100, "unit": ""},
+     "help": "最差的 5% 画面也要达到的分数，防止个别场景明显变糊。",
+     "cli": {"flag": "--target-low", "metavar": "N"}, "cli_help": "自动寻找：第 5 百分位帧目标（默认 90）",
+     "job": "target_low"},
+    {"key": "auto_min_seconds", "group": "auto", "label": "长度阈值", "type": "number", "default": 120.0,
+     "default_from": "auto_cq.min_duration_seconds", "show_if": {"auto_cq": True},
+     "suggest": [{"value": 0.0, "label": "0 — 所有 SDR 视频都寻找"}, {"value": 60.0, "label": "1 分钟"},
+                 {"value": 120.0, "label": "2 分钟"}, {"value": 180.0, "label": "3 分钟"},
+                 {"value": 300.0, "label": "5 分钟"}, {"value": 600.0, "label": "10 分钟"}],
+     "custom": {"min": 0, "max": 600, "unit": "分钟", "scale": 60},
+     "help": "更短的视频直接用预设 {q_word}。",
+     "cli": {"flag": "--auto-min-seconds", "metavar": "S"},
+     "cli_help": "自动寻找：短于这个长度的视频直接用预设（默认 120 秒）",
+     "job": "auto_min_seconds"},
+    {"key": "auto_range_rel", "group": "auto", "label": "搜索范围", "type": "qrange", "default": [-5, 7],
+     "default_from": ["auto_cq.range_below", "auto_cq.range_above"], "default_sign": [-1, 1],
+     "show_if": {"auto_cq": True},
+     "suggest": [{"value": [-5, 7], "label": "默认"}, {"value": [-7, 9], "label": "更宽"},
+                 {"value": [-3, 5], "label": "更窄"}],
+     "custom": {"min": 1, "max": 63},
+     "help": "预设 {q_word} {base}；范围内都达不到目标时用下限。",
+     "cli": {"flag": "--auto-range", "metavar": "LO-HI"},
+     "cli_help": "自动寻找：CQ/CRF 搜索范围，例如 24-36（默认 预设-5 ～ 预设+7）",
+     "job": "auto_range"},
+
+    # ---------------------------------------------------------------- 高级
+    {"key": "larger", "group": "advanced", "label": "压完比原文件大时", "type": "choice", "default": "copy",
+     "default_from": "output.larger",
+     "choices": [{"value": "copy", "label": "复制原片", "short": "复制原片",
+                  "help": "不用压缩版，把原片原样放进输出（扩展名不变）"},
+                 {"value": "keep", "label": "保留并警告", "short": "保留", "help": "保留压缩版"},
+                 {"value": "discard", "label": "丢弃", "short": "丢弃",
+                  "help": "删除压缩版，记下来以后不再压（原文件不动）"}],
+     "cli": {"flag": "--larger", "always": True,
+             "aliases": [{"flag": "--discard-larger", "value": "discard"},
+                         {"flag": "--keep-larger", "value": "keep"}]},
+     "cli_help": "压完不比原文件小时：copy = 改为复制原片（默认），keep = 保留并警告，discard = 删除并记下",
+     "job": "larger"},
+    {"key": "efficient", "group": "advanced", "label": "源已高效时", "type": "choice", "default": "copy",
+     "default_from": "skip_efficient.enabled", "default_map": {"True": "copy", "False": "encode"},
+     "choices": [{"value": "copy", "label": "复制原片", "short": "复制",
+                  "help": "源已是低码率 HEVC / AV1（bpp 低于阈值）时不重压"},
+                 {"value": "encode", "label": "照常压缩", "short": "照常压缩", "help": "一律重压"}],
+     "help": "阈值在 settings.json 的 skip_efficient 里（HEVC 0.05、AV1 0.04）。快速测试只提示。",
+     "cli": {"flag": "--efficient", "always": True},
+     "cli_help": "源已是低 bpp 的 HEVC/AV1 时：copy = 直接复制原片（默认），encode = 照常压缩",
+     "job": "efficient"},
+    {"key": "redo_changed", "group": "advanced", "label": "改了设置后已完成的文件", "type": "choice",
+     "default": False,
+     "choices": [{"value": False, "label": "跳过", "short": "跳过", "help": "已完成的文件不再压"},
+                 {"value": True, "label": "重压", "short": "重压", "help": "当时的编码设置和现在不同的，重新压"}],
+     "cli": {"flag": "--redo-changed", "switch": True},
+     "cli_help": "已完成的文件如果当时用的编码设置不同，就重新压",
+     "job": "redo_changed"},
+    {"key": "input", "group": "advanced", "label": "输入文件夹", "type": "dir", "default": "",
+     "must_exist": True, "empty_label": "{in_dir}（默认 input/）",
+     "cli": {"positional": True, "metavar": "input"},
+     "cli_help": "输入文件夹（递归扫描子文件夹）。不写 = 项目里的 input/，结果放进 output/",
+     "job": "input_dir"},
+    {"key": "output", "group": "advanced", "label": "输出文件夹", "type": "dir", "default": "",
+     "must_exist": False, "empty_label": "{out_dir}（默认）",
+     "help": "默认：input/ → output/；其他输入文件夹 → 它旁边的 <名>_vidpack",
+     "cli": {"flag": "--output", "short": "-o"},
+     "cli_help": "输出文件夹（默认：不写输入时是 output/，写了输入时是它旁边的 <名>_vidpack）",
+     "job": "output_dir"},
+
+    # ---------------------------------------------------------------- not in the custom menu
+    {"key": "test_seconds", "group": None, "label": "快速测试", "type": "number", "default": 0, "int": True,
+     "menu": False, "remember": False,
+     "cli": {"flag": "--test-seconds", "metavar": "N"}, "cli_help": ">0：每个文件只压前 N 秒（不记入断点清单）",
+     "job": "test_seconds"},
+]
+
+BY_KEY: Dict[str, Dict[str, Any]] = {o["key"]: o for o in OPTIONS}
+
+
+# ====================================================================== conditions and text
+def matches(cond: Optional[Dict[str, Any]], state: Dict[str, Any]) -> bool:
+    for key, want in (cond or {}).items():
+        neg = key.startswith("!")
+        val = state.get(key.lstrip("!"))
+        hit = (val in want) if isinstance(want, list) else (val == want and type(val) is type(want))
+        if hit == neg:
+            return False
+    return True
+
+
+def text(t: Any, state: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None) -> str:
+    """Resolve a text field (see the module docstring) and fill its placeholders."""
+    if isinstance(t, list):
+        t = next((c.get("text", "") for c in t if matches(c.get("if"), state)), "")
+    if isinstance(t, dict):
+        t = t.get(str(state.get(t.get("by"))), "")
+    t = "" if t is None else str(t)
+    if ctx and "{" in t:
+        try:
+            return t.format(**ctx)
+        except (KeyError, IndexError, ValueError):
+            return t
+    return t
+
+
+def applies(opt: Dict[str, Any], state: Dict[str, Any]) -> bool:
+    return matches(opt.get("show_if"), state)
+
+
+def menu_options(group: str, state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [o for o in OPTIONS if o.get("group") == group and o.get("menu", True) and applies(o, state)]
+
+
+# ====================================================================== state
+def _setting(settings: Dict[str, Any], path: str):
+    cur: Any = settings
+    for part in path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def default_of(opt: Dict[str, Any], settings: Dict[str, Any]):
+    d = copy.deepcopy(opt["default"])
+    src = opt.get("default_from")
+    if not src:
+        return d
+    if isinstance(src, list):
+        vals = [_setting(settings, p) for p in src]
+        if any(v is None for v in vals):
+            return d
+        signs = opt.get("default_sign", [1] * len(vals))
+        cand = [int(s * v) for s, v in zip(signs, vals)]
+    else:
+        v = _setting(settings, src)
+        if v is None:
+            return d
+        cand = opt.get("default_map", {}).get(str(v), v)
+    cand = _coerce(opt, cand)
+    return cand if valid(opt, cand) else d
+
+
+def valid(opt: Dict[str, Any], v: Any) -> bool:
+    t = opt["type"]
+    if t == "choice":
+        return any(v == c["value"] and type(v) is type(c["value"]) for c in opt["choices"])
+    if t == "qoffset":
+        return type(v) is int and opt["min"] <= v <= opt["max"]
+    if t == "number":
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return False
+        c = opt.get("custom")
+        lo, hi = (c["min"] * c.get("scale", 1), c["max"] * c.get("scale", 1)) if c else (0, float("inf"))
+        return lo <= v <= hi or any(v == s["value"] for s in opt.get("suggest", []))
+    if t == "qrange":
+        return (isinstance(v, list) and len(v) == 2 and all(type(x) is int for x in v) and v[0] <= v[1])
+    if t == "dir":
+        return isinstance(v, str)
+    return False
+
+
+def _coerce(opt: Dict[str, Any], v: Any) -> Any:
+    if opt["type"] == "number" and isinstance(v, (int, float)) and not isinstance(v, bool):
+        return int(v) if opt.get("int") else float(v)
+    if opt["type"] == "qrange" and isinstance(v, (list, tuple)) and len(v) == 2:
+        try:
+            return sorted(int(x) for x in v)
+        except (TypeError, ValueError):
+            return v
+    return v
+
+
+def defaults(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Every option at its default (settings.json decides where an option says default_from)."""
+    return {o["key"]: default_of(o, settings) for o in OPTIONS}
+
+
+def load_state(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Defaults, overlaid with the remembered choices that are still valid."""
+    state = defaults(settings)
+    saved = settings.get("menu", {}) or {}
+    for o in OPTIONS:
+        if o.get("remember", True) and o["key"] in saved:
+            v = _coerce(o, saved[o["key"]])
+            if valid(o, v):
+                state[o["key"]] = v
+    return state
+
+
+def remembered(state: Dict[str, Any]) -> Dict[str, Any]:
+    """What goes into settings.local.json "menu"."""
+    return {o["key"]: state[o["key"]] for o in OPTIONS if o.get("remember", True)}
+
+
+def effective(state: Dict[str, Any]) -> Dict[str, Any]:
+    """What a run actually uses: quick test turns the off_in_test options off."""
+    st = dict(state)
+    if st.get("test_seconds"):
+        for o in OPTIONS:
+            if o.get("off_in_test"):
+                st[o["key"]] = copy.deepcopy(o["default"])
+    return st
+
+
+# ====================================================================== display context
+def preset_of(state: Dict[str, Any], presets: Dict[str, Any]) -> Dict[str, Any]:
+    return presets.get("presets", {}).get(f"{state['codec']}-{state['mode']}", {})
+
+
+def q_range(state: Dict[str, Any], presets: Dict[str, Any], rel=None) -> Tuple[int, int]:
+    base = preset_of(state, presets).get("quality", 29)
+    lo, hi = rel if rel is not None else state["auto_range_rel"]
+    return base + lo, base + hi
+
+
+def choice_of(opt: Dict[str, Any], value: Any) -> Optional[Dict[str, Any]]:
+    return next((c for c in opt.get("choices", []) if c["value"] == value and type(c["value"]) is type(value)),
+                None)
+
+
+def context(state: Dict[str, Any], presets: Dict[str, Any], dirs: Tuple[Any, Any] = ("", "")) -> Dict[str, Any]:
+    """Placeholder values for every text template."""
+    p = preset_of(state, presets)
+    base, bonus = p.get("quality", 0), p.get("bonus_422", 0)
+    off = state.get("quality_offset", 0)
+    lo, hi = q_range(state, presets)
+    mins = state.get("auto_min_seconds", 0) / 60
+    ctx: Dict[str, Any] = {
+        "q_word": "CQ" if state["mode"] == "gpu" else "CRF",
+        "base": base, "offset": off, "actual": base + off, "bonus": bonus,
+        "q422": f"（4:2:2 素材 {base + off + bonus}）" if bonus else "",
+        "lo": lo, "hi": hi,
+        "target_mean": state.get("target_mean", 0), "target_low": state.get("target_low", 0),
+        "auto_min": f"{mins:g} 分钟",
+        "in_dir": str(dirs[0]), "out_dir": str(dirs[1]),
+    }
+    for key in ("mode", "codec", "aq", "larger", "efficient", "redo_changed", "auto_cq"):
+        c = choice_of(BY_KEY[key], state.get(key))
+        name = {"redo_changed": "redo", "auto_cq": "auto"}.get(key, key)
+        ctx[f"{name}_short"] = text(c.get("short", c["label"]), state) if c else ""
+    return ctx
+
+
+def value_text(opt: Dict[str, Any], state: Dict[str, Any], ctx: Dict[str, Any], with_notes: bool = True) -> str:
+    """The current value as shown in a menu row / GUI label."""
+    v, t = state[opt["key"]], opt["type"]
+    if opt.get("summary"):
+        s = text(opt["summary"], state, ctx)
+    elif t == "choice":
+        c = choice_of(opt, v)
+        s = text(c["label"], state, ctx) if c else str(v)
+    elif t == "qoffset":
+        s = f"{v:+d}"
+    elif t == "number":
+        sug = next((x for x in opt.get("suggest", []) if x["value"] == v), None)
+        if sug:
+            s = text(sug["label"], state, ctx).split(" — ")[0]
+        else:
+            c = opt.get("custom") or {}
+            s = f"{v / c.get('scale', 1):g} {c.get('unit', '')}".strip()
+    elif t == "qrange":
+        s = f"{ctx['q_word']} {ctx['base'] + v[0]}～{ctx['base'] + v[1]}"
+    elif t == "dir":
+        s = v or text(opt.get("empty_label", "默认"), state, ctx)
+    else:
+        s = str(v)
+    if with_notes:
+        notes = [text(n["text"], state, ctx) for n in opt.get("notes", []) if matches(n.get("if"), state)]
+        if notes:
+            s += "（" + "；".join(notes) + "）"
+    return s
+
+
+def choices_for(opt: Dict[str, Any], state: Dict[str, Any], ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """[{"value", "label", "help"}] for a choice-like option, texts resolved. qrange values are relative."""
+    t = opt["type"]
+    out: List[Dict[str, Any]] = []
+    if t == "choice":
+        for c in opt["choices"]:
+            out.append({"value": c["value"], "label": text(c["label"], state, ctx),
+                        "help": text(c.get("help", ""), state, ctx)})
+    elif t == "qoffset":
+        for v in range(opt["min"], opt["max"] + 1):
+            out.append({"value": v, "label": text(opt["choice_label"], state, dict(ctx, value=v, q=ctx["base"] + v)),
+                        "help": opt.get("choice_help", {}).get(str(v), "")})
+    elif t == "number":
+        for s in opt.get("suggest", []):
+            lab, _, hlp = text(s["label"], state, ctx).partition(" — ")
+            out.append({"value": s["value"], "label": lab, "help": hlp})
+    elif t == "qrange":
+        for s in opt.get("suggest", []):
+            lo, hi = ctx["base"] + s["value"][0], ctx["base"] + s["value"][1]
+            out.append({"value": list(s["value"]), "label": f"{ctx['q_word']} {lo}～{hi}",
+                        "help": text(s["label"], state, ctx)})
+    return out
+
+
+def describe(state: Dict[str, Any], presets: Dict[str, Any], dirs=("", "")) -> str:
+    return text(SUMMARY, state, context(state, presets, dirs))
+
+
+# ====================================================================== command line
+def add_arguments(ap) -> None:
+    """Add every option with a "cli" entry to an argparse parser. dest = the option key."""
+    for o in OPTIONS:
+        cli = o.get("cli")
+        if not cli:
+            continue
+        h, t = o.get("cli_help", text(o.get("help", ""), {})), o["type"]
+        if cli.get("positional"):
+            ap.add_argument(o["key"], nargs="?", metavar=cli.get("metavar", o["key"]), help=h)
+            continue
+        flags = [cli["short"], cli["flag"]] if cli.get("short") else [cli["flag"]]
+        kw: Dict[str, Any] = {"dest": o["key"], "help": h}
+        if cli.get("metavar"):
+            kw["metavar"] = cli["metavar"]
+        if cli.get("switch"):
+            ap.add_argument(*flags, action="store_true", default=o["default"], **kw)
+        elif t == "choice":
+            ap.add_argument(*flags, choices=[str(c["value"]) for c in o["choices"]], default=_cli_default(o), **kw)
+        elif t == "qoffset" or (t == "number" and o.get("int")):
+            ap.add_argument(*flags, type=int, default=_cli_default(o), **kw)
+        elif t == "number":
+            ap.add_argument(*flags, type=float, default=_cli_default(o), **kw)
+        else:
+            ap.add_argument(*flags, default=None, **kw)
+        for a in cli.get("aliases", []):
+            ap.add_argument(a["flag"], dest=o["key"], action="store_const", const=a["value"],
+                            help=f"同 {cli['flag']} {a['value']}")
+
+
+def _cli_default(o: Dict[str, Any]):
+    """Options whose default lives in settings.json stay None so the engine reads settings."""
+    return None if o.get("default_from") else o["default"]
+
+
+def parse_range(text_: Any) -> Optional[Tuple[int, int]]:
+    if not text_:
+        return None
+    try:
+        lo, hi = (int(x) for x in str(text_).replace("~", "-").replace("～", "-").split("-", 1))
+    except ValueError:
+        raise ValueError(f"范围格式应为 LO-HI，例如 24-36，现在是 {text_}")
+    return (min(lo, hi), max(lo, hi))
+
+
+def job_kwargs(args) -> Dict[str, Any]:
+    """Parsed arguments -> JobOptions keyword arguments."""
+    kw: Dict[str, Any] = {}
+    for o in OPTIONS:
+        if not o.get("job"):
+            continue
+        v = getattr(args, o["key"], None)
+        if o["type"] == "dir":
+            v = Path(v) if v else None
+        elif o["type"] == "qrange":
+            v = parse_range(v)
+        elif o["key"] == "test_seconds":
+            v = max(0, v or 0)
+        kw[o["job"]] = v
+    return kw
+
+
+def to_argv(state: Dict[str, Any], presets: Dict[str, Any]) -> List[str]:
+    """State -> the same arguments `py -3 -m vidpack` takes (quick test: AQ / auto CQ off)."""
+    st = effective(state)
+    argv: List[str] = []
+    for o in OPTIONS:
+        cli = o.get("cli")
+        if not cli or not applies(o, st):
+            continue
+        v, t = st[o["key"]], o["type"]
+        if cli.get("positional"):
+            if v:
+                argv.insert(0, v)
+        elif t == "dir":
+            if v:
+                argv += [cli["flag"], v]
+        elif cli.get("switch"):
+            if v:
+                argv.append(cli["flag"])
+        elif t == "qoffset":
+            if v:
+                argv.append(f"{cli['flag']}={v:+d}")
+        elif t == "qrange":
+            lo, hi = q_range(st, presets, v)
+            argv += [cli["flag"], f"{lo}-{hi}"]
+        elif cli.get("always") or o.get("default_from") or v != o["default"]:
+            argv += [cli["flag"], f"{v:g}" if isinstance(v, float) else str(v)]
+    return argv
+
+
+def command_line(argv: Iterable[str]) -> str:
+    return "py -3 -m vidpack " + subprocess.list2cmdline(list(argv))

@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Optional
@@ -61,13 +62,40 @@ def find_tool(name: str, configured: str = "", required: bool = True) -> Optiona
     return None
 
 
-def run(cmd, **kw) -> subprocess.CompletedProcess:
-    """subprocess.run with UTF-8 text and no console window."""
+class Cancelled(KeyboardInterrupt):
+    """A run was stopped through a cancel token (GUI Stop button); handled like Ctrl+C."""
+
+
+def run(cmd, cancel=None, **kw) -> subprocess.CompletedProcess:
+    """subprocess.run with UTF-8 text and no console window.
+    With `cancel` (anything with a .cancelled attribute) the tool is killed within 0.2 s of it being set."""
     kw.setdefault("capture_output", True)
     kw.setdefault("text", True)
     kw.setdefault("encoding", "utf-8")
     kw.setdefault("errors", "replace")
-    return subprocess.run(cmd, creationflags=NO_WINDOW, **kw)
+    if cancel is None:
+        return subprocess.run(cmd, creationflags=NO_WINDOW, **kw)
+    timeout = kw.pop("timeout", None)
+    if kw.pop("capture_output"):
+        kw["stdout"] = kw["stderr"] = subprocess.PIPE
+    kw.setdefault("stdin", subprocess.DEVNULL)
+    deadline = time.monotonic() + timeout if timeout else None
+    with subprocess.Popen(cmd, creationflags=NO_WINDOW, **kw) as proc:
+        while True:
+            if cancel.cancelled:
+                proc.kill()
+                proc.communicate()
+                raise Cancelled()
+            if deadline and time.monotonic() > deadline:
+                proc.kill()
+                proc.communicate()
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            try:
+                out, err = proc.communicate(timeout=0.2)   # retrying after a timeout loses no output
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def find_tools(settings: Dict) -> Tools:

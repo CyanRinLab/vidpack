@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__
+from . import __version__, options
 from .core import backends
 from .core.config import ConfigError, load_presets, load_settings
 from .core.events import (ERROR, SUCCESS, WARNING, BatchPlanned, CancelToken, Event, FileFinished,
@@ -60,30 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="vidpack",
         description="批量压缩视频用于长期归档（HEVC/AV1 10-bit，保留 HDR 和元数据，原文件不动）。")
-    ap.add_argument("input", nargs="?", type=Path,
-                    help="输入文件夹（递归扫描子文件夹）。不写 = 项目里的 input/，结果放进 output/")
-    ap.add_argument("-o", "--output", type=Path,
-                    help="输出文件夹（默认：不写输入时是 output/，写了输入时是它旁边的 <名>_vidpack）")
-    ap.add_argument("--mode", choices=["gpu", "cpu"], default="gpu",
-                    help="gpu = NVENC，快（默认）；cpu = x265/SVT-AV1，体积最小但很慢")
-    ap.add_argument("--codec", choices=["hevc", "av1"], default="hevc", help="默认 hevc；av1 需要较新的设备播放")
-    ap.add_argument("--quality-offset", type=int, default=0, help="+ = 更小/质量更低，- = 更大/质量更高")
-    ap.add_argument("--test-seconds", type=int, default=0, help=">0：每个文件只压前 N 秒（不记入断点清单）")
-    ap.add_argument("--discard-larger", action="store_true", default=None,
-                    help="压完不比原文件小就删除输出，并记录下来避免下次重压")
-    ap.add_argument("--keep-larger", dest="discard_larger", action="store_false", default=None,
-                    help="压完比原文件大也保留输出（只警告），覆盖 settings.json 的设置")
-    ap.add_argument("--redo-changed", action="store_true",
-                    help="已完成的文件如果当时用的编码设置不同，就重新压")
-    ap.add_argument("--aq", action="store_true",
-                    help="自适应量化：GPU 开 spatial+temporal AQ，CPU 用加强的 AQ（默认关；快速测试时固定关）")
-    ap.add_argument("--auto-cq", action="store_true",
-                    help="按画质目标为每个视频自动寻找 CQ（默认关；快速测试时固定关）")
-    ap.add_argument("--target-vmaf", type=float, metavar="N", help="自动寻找：VMAF 平均目标（默认 95）")
-    ap.add_argument("--target-low", type=float, metavar="N", help="自动寻找：第 5 百分位帧目标（默认 90）")
-    ap.add_argument("--auto-min-seconds", type=float, metavar="S",
-                    help="自动寻找：短于这个长度的视频直接用预设（默认 120 秒）")
-    ap.add_argument("--auto-range", metavar="LO-HI", help="自动寻找：CQ/CRF 搜索范围，例如 24-36（默认 预设-5 ～ 预设+7）")
+    options.add_arguments(ap)        # every user-facing option, from vidpack/options.py
     ap.add_argument("--type", dest="force_type", choices=["SDR", "HDR", "HLG", "DV", "LOG"],
                     help="强制指定所有文件的类型（用于识别不了的 Log 素材等）")
     ap.add_argument("--dry-run", action="store_true", help="只显示文件名计划，不压缩")
@@ -96,24 +73,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def options_from_args(args: argparse.Namespace) -> JobOptions:
-    """Command-line arguments -> engine options. The menu goes through here too."""
-    return JobOptions(
-        input_dir=args.input, output_dir=args.output, mode=args.mode, codec=args.codec,
-        quality_offset=args.quality_offset, test_seconds=max(0, args.test_seconds),
-        discard_larger=args.discard_larger, redo_changed=args.redo_changed,
-        force_type=args.force_type, dry_run=args.dry_run,
-        aq=args.aq, auto_cq=args.auto_cq, target_mean=args.target_vmaf, target_low=args.target_low,
-        auto_min_seconds=args.auto_min_seconds, auto_range=parse_range(args.auto_range))
+    """Command-line arguments -> engine options. The menu and the GUI go through here too."""
+    try:
+        kw = options.job_kwargs(args)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    return JobOptions(**kw, force_type=args.force_type, dry_run=args.dry_run)
 
 
 def parse_range(text):
-    if not text:
-        return None
     try:
-        lo, hi = (int(x) for x in str(text).replace("~", "-").split("-", 1))
-    except ValueError:
-        raise SystemExit(f"--auto-range 格式应为 LO-HI，例如 24-36，现在是 {text}")
-    return (min(lo, hi), max(lo, hi))
+        return options.parse_range(text)
+    except ValueError as e:
+        raise SystemExit(str(e))
 
 
 def _prepare_console():
