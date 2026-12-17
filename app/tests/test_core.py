@@ -125,6 +125,17 @@ class TestSettings(unittest.TestCase):
             self.assertTrue(s["naming"]["omit_sdr"])          # untouched keys survive
 
 
+class TestDefaultPaths(unittest.TestCase):
+    def test_input_output_live_in_project_folder(self):
+        from vidpack.core.config import APP_DIR, PROJECT_DIR, default_paths
+        self.assertEqual(APP_DIR.name, "app")
+        self.assertEqual(PROJECT_DIR, APP_DIR.parent)
+        i, o = default_paths(SETTINGS)
+        self.assertEqual((i, o), (PROJECT_DIR / "input", PROJECT_DIR / "output"))
+        i, o = default_paths({"paths": {"default_input": "X:/in", "default_output": "out2"}})
+        self.assertEqual((i, o), (Path("X:/in"), PROJECT_DIR / "out2"))
+
+
 class TestManifest(unittest.TestCase):
     def test_done_and_changed(self):
         with tempfile.TemporaryDirectory() as d:

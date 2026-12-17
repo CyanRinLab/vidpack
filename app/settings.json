@@ -7,8 +7,14 @@
     "exiftool_path": ""
   },
 
+  "paths": {
+    "_comment": "Used when no folder is given (double-click on a .cmd). Relative paths are relative to the project folder (the one with input/ and output/).",
+    "default_input": "input",
+    "default_output": "output"
+  },
+
   "output": {
-    "_comment": "Default output folder = <input folder name> + folder_suffix, next to the input folder. container: mp4 or mov.",
+    "_comment": "When an input folder IS given without --output, the output goes next to it: <input folder name> + folder_suffix. container: mp4 or mov.",
     "folder_suffix": "_vidpack",
     "container": "mp4",
     "discard_larger": false

@@ -21,13 +21,12 @@
 
 # Output folders
 Compressed/
-output/
 out/
 vidpack_out/
 
 # Tuning tool samples and results
-tools/tuning/samples/
-tools/tuning/results/
+app/tools/tuning/samples/
+app/tools/tuning/results/
 
 # Logs and manifests produced by runs
 *.log
@@ -41,9 +40,9 @@ ffplay.exe
 exiftool.exe
 exiftool(-k).exe
 exiftool_files/
-tools/bin/
-tools/ffmpeg/
-tools/exiftool/
+app/tools/bin/
+app/tools/ffmpeg/
+app/tools/exiftool/
 
 # Python
 __pycache__/
@@ -68,3 +67,9 @@ test sample_vidpack/
 
 # Settings for this computer only (copy settings.local.example.json)
 settings.local.json
+
+# Working folders: keep the folders (.gitkeep), never their contents
+input/*
+!input/.gitkeep
+output/*
+!output/.gitkeep

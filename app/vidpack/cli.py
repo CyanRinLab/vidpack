@@ -60,8 +60,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="vidpack",
         description="批量压缩视频用于长期归档（HEVC/AV1 10-bit，保留 HDR 和元数据，原文件不动）。")
-    ap.add_argument("input", nargs="?", type=Path, help="输入文件夹（递归扫描子文件夹）")
-    ap.add_argument("-o", "--output", type=Path, help="输出文件夹（默认：输入文件夹旁边的 <名>_vidpack）")
+    ap.add_argument("input", nargs="?", type=Path,
+                    help="输入文件夹（递归扫描子文件夹）。不写 = 项目里的 input/，结果放进 output/")
+    ap.add_argument("-o", "--output", type=Path,
+                    help="输出文件夹（默认：不写输入时是 output/，写了输入时是它旁边的 <名>_vidpack）")
     ap.add_argument("--mode", choices=["gpu", "cpu"], default="gpu",
                     help="gpu = NVENC，快（默认）；cpu = x265/SVT-AV1，体积最小但很慢")
     ap.add_argument("--codec", choices=["hevc", "av1"], default="hevc", help="默认 hevc；av1 需要较新的设备播放")
@@ -78,6 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--settings", type=Path, help="settings.json 路径")
     ap.add_argument("--presets", type=Path, help="presets.json 路径")
     ap.add_argument("--no-color", action="store_true", help="不使用彩色输出")
+    ap.add_argument("--pause", action="store_true", help="结束后等按任意键再关闭窗口（双击 .cmd 用）")
     ap.add_argument("--version", action="version", version=f"vidpack {__version__}")
     return ap
 
@@ -92,9 +95,30 @@ def _prepare_console():
             pass
 
 
+def _wait_for_key():
+    """Keep a double-clicked console window open. Skipped when not attached to a console."""
+    if not (sys.stdin and sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    print("\n按任意键关闭窗口……", end="", flush=True)
+    try:
+        import msvcrt
+        msvcrt.getch()
+    except ImportError:
+        input()
+    print()
+
+
 def main(argv=None) -> int:
     _prepare_console()
     args = build_parser().parse_args(argv)
+    try:
+        return _main(args)
+    finally:
+        if args.pause:
+            _wait_for_key()
+
+
+def _main(args) -> int:
     console = ConsoleRenderer(color=not args.no_color)
     try:
         settings = load_settings(args.settings)
@@ -112,11 +136,6 @@ def main(argv=None) -> int:
                 status = console._c(SUCCESS, "可用") if not err else console._c(WARNING, err)
                 print(f"{b.label} {codec}: {status}")
         return 0
-
-    if args.input is None:
-        build_parser().print_usage()
-        console(LogEvent(ERROR, "请指定输入文件夹，例如：py -3 -m vidpack \"D:\\Videos\\2026\""))
-        return 2
 
     opts = JobOptions(
         input_dir=args.input, output_dir=args.output, mode=args.mode, codec=args.codec,

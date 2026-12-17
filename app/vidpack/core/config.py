@@ -17,9 +17,19 @@ def app_dir() -> Path:
 
 APP_DIR = app_dir()
 
+
+def project_dir() -> Path:
+    """Folder the user works in (holds input/, output/ and the .cmd launchers).
+    The code lives in its app/ subfolder."""
+    return APP_DIR.parent if APP_DIR.name.lower() == "app" else APP_DIR
+
+
+PROJECT_DIR = project_dir()
+
 # Used when settings.json is missing a key, so an older settings file keeps working.
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "tools": {"ffmpeg_dir": "", "exiftool_path": ""},
+    "paths": {"default_input": "input", "default_output": "output"},
     "output": {"folder_suffix": "_vidpack", "container": "mp4", "discard_larger": False},
     "naming": {
         "template": "{date}_{time}_{src}_{type}",
@@ -96,3 +106,12 @@ def load_settings(path: Optional[Path] = None) -> Dict[str, Any]:
     if local.exists():
         data = _deep_merge(data, _read_json(local))
     return data
+
+
+def default_paths(settings: Dict[str, Any]) -> "tuple[Path, Path]":
+    """input/ and output/ used when no folder is given (relative paths = project folder)."""
+    p = settings.get("paths", {})
+    def resolve(v: str) -> Path:
+        q = Path(v)
+        return q if q.is_absolute() else PROJECT_DIR / q
+    return resolve(p.get("default_input", "input")), resolve(p.get("default_output", "output"))

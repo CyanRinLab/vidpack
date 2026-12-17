@@ -4,10 +4,10 @@
 Standalone: the main program never calls this, and this never edits presets.json.
 It only reads presets.json for the current base arguments and prints suggestions.
 
-    py -3 tools/tuning/tune.py prepare "D:/clip.mp4" --start 10 --duration 20
-    py -3 tools/tuning/tune.py search  --encoder hevc_nvenc
-    py -3 tools/tuning/tune.py compare --encoder hevc_nvenc --q 29
-    py -3 tools/tuning/tune.py list
+    py -3 app/tools/tuning/tune.py prepare "D:/clip.mp4" --start 10 --duration 20
+    py -3 app/tools/tuning/tune.py search  --encoder hevc_nvenc
+    py -3 app/tools/tuning/tune.py compare --encoder hevc_nvenc --q 29
+    py -3 app/tools/tuning/tune.py list
 
 Needs an FFmpeg with libvmaf (e.g. the gyan.dev "full" build).
 VMAF is not reliable on HDR (PQ/HLG) footage: use SDR samples.

@@ -90,6 +90,9 @@ class BatchSummary:
     report_csv: Optional[Path] = None
     log_file: Optional[Path] = None
     cancelled: bool = False
+    input_dir: Optional[Path] = None
+    totals: tuple = (0, 0, 0)      # all finished outputs in the manifest: (files, source bytes, output bytes)
+    test_mode: bool = False
 
     def count(self, status: str) -> int:
         return sum(1 for r in self.results if r.status == status)

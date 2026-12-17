@@ -2,43 +2,63 @@
 
 基于 FFmpeg 的视频批量压缩工具，用于长期归档：10-bit HEVC / AV1 输出，保留 HDR、色彩标签和拍摄元数据，按“拍摄时间_来源_类型”重命名，原文件绝不修改。
 
-核心引擎（`vidpack/core`）和外壳（目前是命令行，以后加 PySide6 GUI）分开：引擎不打印任何东西，进度通过事件回调报告。
+## 日常使用（不用打命令）
+
+```
+vidpack/
+├─ input/            把要压缩的视频放这里（可以有子文件夹）
+├─ output/           压缩结果、CSV 报告、续跑清单
+├─ 压缩_GPU.cmd      双击：处理 input/ → output/（NVIDIA 显卡，快）
+├─ 压缩_CPU.cmd      双击：同上，用 CPU（体积最小，很慢）
+├─ 快速测试.cmd      双击：同上，每个文件只压前 20 秒，先看效果
+└─ app/              程序、配置和工具
+```
+
+1. 把视频放进 `input/`
+2. 双击 `压缩_GPU.cmd`
+3. 跑完窗口会停住，显示汇总：成功、跳过、失败，本次和累计节省了多少空间。按任意键关闭
+
+- 原视频**绝不修改、绝不删除**。`output/` 里的子文件夹结构和 `input/` 一样
+- 可以随时再双击：已经压过的文件按 `output/vidpack_manifest.json` 跳过，只压新放进来的
+- 也可以把任意文件夹**拖到** `.cmd` 上：结果放在那个文件夹旁边的 `<名>_vidpack`
 
 ## 依赖
 
 - Python 3.10+（Windows 上用 `py -3`）
-- [FFmpeg](https://ffmpeg.org/) 含 ffprobe。查找顺序：`settings.local.json` 的 `tools.ffmpeg_dir` → 项目 `tools/` 文件夹 → PATH
-- [ExifTool](https://exiftool.org/)（可选，强烈建议）：放在 `tools/exiftool/exiftool.exe` 或 PATH。没有时跳过元数据补写，不会中断
+- [FFmpeg](https://ffmpeg.org/) 含 ffprobe。查找顺序：`app/settings.local.json` 的 `tools.ffmpeg_dir` → `app/tools/` 文件夹 → PATH
+- [ExifTool](https://exiftool.org/)（可选，强烈建议）：放在 `app/tools/exiftool/exiftool.exe` 或 PATH。没有时跳过元数据补写，不会中断
 
 除此之外没有任何第三方 Python 包。
 
-## 设置文件
+## 设置文件（在 app/ 里）
 
-- `settings.json`：通用默认值（文件名模板、设备代码、Log 识别规则等），随仓库提交
+- `settings.json`：通用默认值（默认输入 / 输出文件夹、文件名模板、设备代码、Log 识别规则等），随仓库提交
 - `settings.local.json`：只属于你这台电脑的设置（例如 FFmpeg 路径），**不进 git**。复制 `settings.local.example.json` 改名后只写需要改的键，会覆盖 `settings.json` 里的同名值
 
-## 使用
+## 命令行
 
-双击 `vidpack_GPU.cmd`（或 `vidpack_CPU.cmd`），把文件夹拖上去或粘贴路径。命令行：
+在 `app/` 文件夹里运行：
 
 ```powershell
-py -3 -m vidpack "D:\Videos\2026"                      # GPU（NVENC HEVC），输出到 D:\Videos\2026_vidpack
-py -3 -m vidpack "D:\Videos\2026" --test-seconds 20    # 每个文件只压前 20 秒，先看效果
-py -3 -m vidpack "D:\Videos\2026" --mode cpu           # x265，体积最小但很慢
-py -3 -m vidpack "D:\Videos\2026" --codec av1          # NVENC AV1（RTX 40 系及以后）
-py -3 -m vidpack "D:\Videos\2026" --dry-run            # 只看文件名计划
+py -3 -m vidpack                                        # input/ → output/，GPU（NVENC HEVC）
+py -3 -m vidpack "D:\Videos\2026"                       # 指定文件夹，输出到 D:\Videos\2026_vidpack
+py -3 -m vidpack --test-seconds 20                      # 每个文件只压前 20 秒
+py -3 -m vidpack --mode cpu                             # x265，体积最小但很慢
+py -3 -m vidpack --codec av1                            # NVENC AV1（RTX 40 系及以后）
+py -3 -m vidpack --dry-run                              # 只看文件名计划
 py -3 -m vidpack --check                                # 检查工具和 GPU 编码器
 ```
 
 | 选项 | 说明 |
 |---|---|
-| `-o, --output` | 输出文件夹（默认输入文件夹旁边的 `<名>_vidpack`），子文件夹结构照原样复制 |
+| `-o, --output` | 输出文件夹（默认：不写输入时是 `output/`，写了输入时是它旁边的 `<名>_vidpack`） |
 | `--quality-offset N` | + 更小 / 质量更低，- 更大 / 质量更高 |
 | `--discard-larger` | 压完不比原文件小就删除输出，并记录下来，下次不再压 |
 | `--redo-changed` | 已完成的文件如果当时的编码设置不同，就重新压（默认跳过） |
 | `--type LOG` | 强制所有文件的类型（识别不了的 Log 素材）；也可以在 `settings.json` 的 `type_rules` 里按文件夹指定 |
+| `--pause` | 结束后等按任意键再关闭窗口（`.cmd` 用） |
 
-## 编码参数（presets.json）
+## 编码参数（app/presets.json）
 
 | 预设 | 编码器 | 质量 |
 |---|---|---|
@@ -47,7 +67,7 @@ py -3 -m vidpack --check                                # 检查工具和 GPU �
 | `hevc-cpu` | x265 slow | CRF 26 |
 | `av1-cpu` | SVT-AV1 preset 5 | CRF 38 |
 
-全部输出 10-bit 4:2:0，GOP 2 秒，HEVC 用 `hvc1` 标签；4:2:2 / 4:4:4 素材质量值加成（HEVC/NVENC −1，SVT-AV1 −2）。参数只在 `presets.json` 里改。想找更好的参数，用独立的调优工具 [tools/tuning](tools/tuning/README.md)。
+全部输出 10-bit 4:2:0，GOP 2 秒，HEVC 用 `hvc1` 标签；4:2:2 / 4:4:4 素材质量值加成（HEVC/NVENC −1，SVT-AV1 −2）。参数只在 `presets.json` 里改。想找更好的参数，用独立的调优工具 [app/tools/tuning](app/tools/tuning/README.md)。
 
 ## 素材处理
 
@@ -85,10 +105,13 @@ py -3 -m vidpack --check                                # 检查工具和 GPU �
 ## 开发
 
 ```powershell
+cd app
 py -3 -m unittest discover tests
 ```
 
-原版 PowerShell 脚本 `Compress-Videos.ps1`（`Run_*.cmd`）和未测试的 Python 改写版 `legacy/compress_videos.py` 保留作参考。
+核心引擎（`app/vidpack/core`）和外壳（目前是命令行，以后加 PySide6 GUI）分开：引擎不打印任何东西，进度通过事件回调报告。
+
+原版 PowerShell 脚本 `app/Compress-Videos.ps1`（`app/Run_*.cmd`）和未测试的 Python 改写版 `app/legacy/compress_videos.py` 保留作参考。
 
 ## 许可证
 

@@ -67,6 +67,17 @@ class Manifest:
             if e.get("output") and e.get("status") in (DONE, DISCARDED_LARGER):
                 yield e["output"].replace("\\", "/").lower()
 
+    def totals(self, output_dir: Path) -> "tuple[int, int, int]":
+        """(files, source bytes, output bytes) over finished outputs that still exist."""
+        n = tin = tout = 0
+        for e in self.entries.values():
+            if e.get("status") == DONE and e.get("in_size") and e.get("out_size") \
+                    and (output_dir / e.get("output", "")).is_file():
+                n += 1
+                tin += e["in_size"]
+                tout += e["out_size"]
+        return n, tin, tout
+
     def record(self, rel_source: str, size: int, mtime_ns: int, output_rel: str, status: str,
                settings_key: str, extra: Optional[dict] = None):
         entry = {

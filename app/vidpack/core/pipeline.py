@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Set
 
 from . import backends, metadata
 from .classify import Classification, classify
-from .config import load_presets, load_settings
+from .config import default_paths, load_presets, load_settings
 from .events import (ST_CANCELLED, ST_FAILED, ST_LARGER, ST_OK, ST_SKIPPED, BatchFinished, BatchPlanned,
                      BatchSummary, CancelToken, Event, FileFinished, FileProgress, FileResult, FileStarted,
                      LogEvent, Reporter)
@@ -29,8 +29,8 @@ CONTAINER_FORMAT = {"mp4": "mp4", "mov": "mov"}
 
 @dataclass
 class JobOptions:
-    input_dir: Path
-    output_dir: Optional[Path] = None
+    input_dir: Optional[Path] = None      # None = settings paths.default_input (input/)
+    output_dir: Optional[Path] = None     # None = input/ -> output/, a given folder -> <name>_vidpack beside it
     mode: str = "gpu"                    # gpu | cpu
     codec: str = "hevc"                  # hevc | av1
     quality_offset: int = 0
@@ -76,6 +76,10 @@ def scan(input_dir: Path, exclude: Optional[Path] = None) -> List[Path]:
 
 def _fmt_mb(n: int) -> str:
     return f"{n / 2**20:,.1f} MB"
+
+
+def _fmt_gb(n: int) -> str:
+    return f"{n / 2**30:.2f} GB" if abs(n) >= 2**30 else f"{n / 2**20:,.1f} MB"
 
 
 def _fmt_time(sec: float) -> str:
@@ -129,10 +133,17 @@ class BatchRunner:
     def run(self) -> BatchSummary:
         opt = self.opt
         start = monotonic()
-        in_dir = Path(opt.input_dir).resolve()
+        def_in, def_out = default_paths(self.settings)
+        if opt.input_dir:
+            in_dir = Path(opt.input_dir).resolve()
+            fallback_out = default_output_dir(in_dir, self.settings)
+        else:
+            in_dir = def_in.resolve()
+            fallback_out = def_out.resolve()
+            in_dir.mkdir(parents=True, exist_ok=True)
         if not in_dir.is_dir():
             raise FileNotFoundError(f"输入文件夹不存在：{in_dir}")
-        out_dir = Path(opt.output_dir).resolve() if opt.output_dir else default_output_dir(in_dir, self.settings)
+        out_dir = Path(opt.output_dir).resolve() if opt.output_dir else fallback_out
         if out_dir == in_dir:
             raise ValueError("输出文件夹不能和输入文件夹相同")
         self.in_dir, self.out_dir = in_dir, out_dir
@@ -239,7 +250,8 @@ class BatchRunner:
         results = [it.result for it in items if it.result is not None]
         report = out_dir / f"vidpack_report_{stamp}.csv"
         write_report(report, results)
-        summary = BatchSummary(results, 0, out_dir, report_csv=report, cancelled=cancelled)
+        summary = BatchSummary(results, 0, out_dir, report_csv=report, cancelled=cancelled,
+                               input_dir=in_dir, totals=manifest.totals(out_dir), test_mode=bool(opt.test_seconds))
         self._log_summary(summary)
         rep.emit(BatchFinished(summary))
         return summary
@@ -431,7 +443,8 @@ class BatchRunner:
                 rep.warning("  输出不比原文件小，保留原文件可能更好。")
         if not opt.test_seconds:
             manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, status, self.settings_key,
-                            {"encoder": res.encoder, "type": cls.type})
+                            {"encoder": res.encoder, "type": cls.type, "in_size": in_size,
+                             "out_size": out_size if status == DONE else 0})
         rep.emit(FileFinished(idx, res))
         return res
 
@@ -550,12 +563,21 @@ class BatchRunner:
         ok = [r for r in s.results if r.status in (ST_OK, ST_LARGER) and r.out_size]
         tin, tout = sum(r.in_size for r in ok), sum(r.out_size for r in ok)
         rep.info("")
-        rep.info(f"结束：成功 {s.count(ST_OK)}，比原文件大 {s.count(ST_LARGER)}，跳过 {s.count(ST_SKIPPED)}，"
+        rep.info("=" * 46)
+        rep.info(f"汇总：成功 {s.count(ST_OK)}，比原文件大 {s.count(ST_LARGER)}，跳过 {s.count(ST_SKIPPED)}，"
                  f"失败 {s.count(ST_FAILED)}" + ("（已中途停止）" if s.cancelled else ""))
         if tin:
-            rep.info(f"体积：{tin / 2**30:.2f} GB → {tout / 2**30:.2f} GB（{tout / tin:.0%}）")
+            est = "（测试模式，按同一片段估算）" if s.test_mode else ""
+            rep.info(f"本次：{_fmt_gb(tin)} → {_fmt_gb(tout)}，节省 {_fmt_gb(tin - tout)}（{1 - tout / tin:.0%}）{est}")
+        else:
+            rep.info("本次没有新压缩的文件。")
+        n, ain, aout = s.totals
+        if n and not s.test_mode:
+            rep.info(f"累计：output 里已完成 {n} 个，{_fmt_gb(ain)} → {_fmt_gb(aout)}，"
+                     f"共节省 {_fmt_gb(ain - aout)}（{1 - aout / ain:.0%}）")
         failed = [r.rel_source for r in s.results if r.status == ST_FAILED]
         if failed:
             rep.error("失败：" + "，".join(failed))
+        rep.info(f"输出：{s.output_dir}")
         rep.info(f"清单：{s.report_csv}")
         rep.info("原文件没有被修改。删除任何东西之前请先检查结果。")
