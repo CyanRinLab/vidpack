@@ -2,6 +2,8 @@
 
 独立工具，主程序不会调用它，它也**不会修改** `presets.json`：只读取里面的当前参数作为基线，最后打印建议片段，由你决定要不要手动换上。
 
+VMAF 计算和二分搜索与主程序的“自动寻找 CQ”共用同一份代码（`app/vidpack/core/quality.py`）。主程序按视频自动选 CQ；这个工具用来研究参数组合（AQ、B 帧、GOP 等）和整体基线。
+
 需要带 libvmaf 的 FFmpeg（例如 gyan.dev 的 full 版）。FFmpeg 的查找顺序：`--ffmpeg-dir` → `settings.local.json` / `settings.json` 的 `tools.ffmpeg_dir` → `app/tools/` 文件夹 → PATH。
 
 > VMAF 对 HDR（PQ/HLG）不准，请用 **SDR** 样片。HDR 样片会给出警告，结果里也会注明。
