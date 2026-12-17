@@ -1,0 +1,138 @@
+"""Unit tests for the pure parts of the engine. Run: py -3 -m unittest discover tests"""
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from vidpack.core import classify, naming
+from vidpack.core.config import load_settings
+from vidpack.core.manifest import DISCARDED_LARGER, DONE, Manifest
+from vidpack.core.probe import MediaInfo
+
+SETTINGS = load_settings()
+
+
+def make_info(format_tags=None, video=None, exif=None, mtime=1_700_000_000.0):
+    v = {"index": 0, "codec_type": "video", "pix_fmt": "yuv420p10le",
+         "avg_frame_rate": "30/1", "r_frame_rate": "30/1"}
+    v.update(video or {})
+    return MediaInfo(path=Path("x.mov"), size=1, mtime=mtime, mtime_ns=int(mtime * 1e9), ctime=mtime,
+                     duration=10.0, format_tags=format_tags or {}, video=v, audio=[], exif=exif or {})
+
+
+class TestCaptureTime(unittest.TestCase):
+    def test_apple_creationdate_keeps_its_local_time(self):
+        info = make_info({"com.apple.quicktime.creationdate": "2026-12-17T14:30:12+0800",
+                          "creation_time": "2026-12-17T06:30:12.000000Z"})
+        ct = naming.capture_time(info)
+        self.assertEqual(ct.local, datetime(2026, 12, 17, 14, 30, 12))
+        self.assertEqual(ct.aware.utcoffset(), timedelta(hours=8))
+
+    def test_exif_datetimeoriginal_beats_creation_time(self):
+        info = make_info({"creation_time": "2025-03-08T02:15:40.000000Z"},
+                         exif={"ExifIFD:DateTimeOriginal": "2025:03:07 21:15:07",
+                               "ExifIFD:OffsetTimeOriginal": "-05:00"})
+        ct = naming.capture_time(info)
+        self.assertEqual(ct.local, datetime(2025, 3, 7, 21, 15, 7))
+        self.assertEqual(ct.aware.utcoffset(), timedelta(hours=-5))
+
+    def test_creation_time_is_utc_converted_to_local(self):
+        info = make_info({"creation_time": "2025-06-21T18:45:10.000000Z"})
+        ct = naming.capture_time(info)
+        expected = datetime(2025, 6, 21, 18, 45, 10, tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
+        self.assertEqual(ct.local, expected)
+
+    def test_creation_time_local_override(self):
+        info = make_info({"creation_time": "2025-06-21T18:45:10.000000Z"})
+        s = {"creation_time_is_local": {"codes": ["ABC"]}}
+        self.assertEqual(naming.capture_time(info, "ABC", s).local, datetime(2025, 6, 21, 18, 45, 10))
+
+    def test_invalid_dates_fall_back_to_mtime(self):
+        info = make_info({"creation_time": "1904-01-01T00:00:00.000000Z"},
+                         exif={"ExifIFD:DateTimeOriginal": "0000:00:00 00:00:00"})
+        self.assertEqual(naming.capture_time(info).source, "文件修改时间")
+
+
+class TestNames(unittest.TestCase):
+    N = SETTINGS["naming"]
+
+    def test_default_template(self):
+        n = naming.render_name(self.N["template"], datetime(2026, 12, 17, 14, 30), "IPH", "HDR", self.N)
+        self.assertEqual(n, "261217_1430_IPH_HDR")
+
+    def test_omit_sdr(self):
+        cfg = dict(self.N, omit_sdr=True)
+        self.assertEqual(naming.render_name(cfg["template"], datetime(2026, 11, 3, 9, 15), "XT5", "SDR", cfg),
+                         "261103_0915_XT5")
+
+    def test_dedupe(self):
+        taken = {"261103_0915_xt5_log", "261103_0915_xt5_log_2"}
+        self.assertEqual(naming.dedupe("261103_0915_XT5_LOG", taken), "261103_0915_XT5_LOG_3")
+        self.assertEqual(naming.dedupe("other", taken), "other")
+
+
+class TestClassify(unittest.TestCase):
+    def test_hlg(self):
+        c = classify.classify(make_info(video={"color_transfer": "arib-std-b67"}), SETTINGS)
+        self.assertEqual((c.type, c.base), ("HLG", "HLG"))
+
+    def test_pq(self):
+        c = classify.classify(make_info(video={"color_transfer": "smpte2084"}), SETTINGS)
+        self.assertEqual((c.type, c.base), ("HDR", "HDR"))
+
+    def test_dolby_vision_84(self):
+        v = {"color_transfer": "arib-std-b67", "side_data_list": [
+            {"side_data_type": "DOVI configuration record", "dv_profile": 8, "dv_bl_signal_compatibility_id": 4}]}
+        c = classify.classify(make_info(video=v), SETTINGS)
+        self.assertEqual((c.type, c.base), ("DV", "HLG"))
+
+    def test_fuji_flog(self):
+        c = classify.classify(make_info(exif={"FujiFilm:VideoRecordingMode": "F-log2",
+                                              "IFD0:Make": "FUJIFILM", "IFD0:Model": "X-T5"}), SETTINGS)
+        self.assertEqual((c.type, c.device_code), ("LOG", "XT5"))
+
+    def test_canon_log_off_is_sdr(self):
+        c = classify.classify(make_info(exif={"Canon:CanonLogVersion": "OFF"}), SETTINGS)
+        self.assertEqual(c.type, "SDR")
+
+    def test_folder_rule_and_force(self):
+        s = dict(SETTINGS, type_rules=[{"pattern": "flog/*", "type": "LOG"}])
+        self.assertEqual(classify.classify(make_info(), s, "FLOG/a.mov").type, "LOG")
+        self.assertEqual(classify.classify(make_info(), SETTINGS, "a.mov", force_type="LOG").type, "LOG")
+
+    def test_device_codes(self):
+        iph = make_info({"com.apple.quicktime.make": "Apple", "com.apple.quicktime.model": "iPhone 16 Pro"})
+        dji = make_info({"encoder": "DJI Osmo Nano"})
+        unknown = make_info({"make": "Acme", "model": "Cam 1"})
+        self.assertEqual(classify.device_code(iph, SETTINGS)[0], "IPH")
+        self.assertEqual(classify.device_code(dji, SETTINGS)[0], "OSN")
+        self.assertEqual(classify.device_code(unknown, SETTINGS)[0], "CAM")
+        self.assertEqual(classify.device_code(make_info(), SETTINGS)[0], "UNK")
+
+
+class TestManifest(unittest.TestCase):
+    def test_done_and_changed(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            (out / "a").mkdir()
+            (out / "a" / "x.mp4").write_bytes(b"1")
+            m = Manifest(out)
+            m.record("a\\clip.mov", 100, 5, "a/x.mp4", DONE, "hevc-gpu q29")
+            m2 = Manifest(out)  # reload from disk
+            self.assertIsNotNone(m2.is_done("a/clip.mov", 100, 5, out))
+            self.assertIsNone(m2.is_done("a/clip.mov", 101, 5, out))           # source changed
+            self.assertIsNotNone(m2.is_done("a/clip.mov", 100, 5, out, "hevc-cpu q26"))
+            self.assertIsNone(m2.is_done("a/clip.mov", 100, 5, out, "hevc-cpu q26", redo_changed=True))
+            (out / "a" / "x.mp4").unlink()
+            self.assertIsNone(m2.is_done("a/clip.mov", 100, 5, out))           # output deleted
+
+    def test_discarded_counts_as_done(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = Manifest(Path(d))
+            m.record("b.mov", 1, 1, "b.mp4", DISCARDED_LARGER, "k")
+            self.assertIsNotNone(m.is_done("b.mov", 1, 1, Path(d)))
+            self.assertIn("b.mp4", list(m.reserved_outputs()))
+
+
+if __name__ == "__main__":
+    unittest.main()
