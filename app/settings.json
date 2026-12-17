@@ -87,5 +87,32 @@
     "exiftool_copy": true,
     "map_to_xmp": true,
     "ffmpeg_metadata_tags": "auto"
+  },
+
+  "skip_efficient": {
+    "_comment": "Copy the source unchanged (no re-encode) when it is already HEVC / AV1 and its bits per pixel (video bit rate / width / height / fps) is below these limits. Recorded as 源已高效，未重压. Quick test only shows a hint. enabled: false = always re-encode.",
+    "enabled": true,
+    "hevc_bpp": 0.05,
+    "av1_bpp": 0.04
+  },
+
+  "logs": {
+    "_comment": "Central history: vidpack_history.sqlite / .csv and vidpack_errors.log. Relative = project folder. Never committed.",
+    "dir": "logs"
+  },
+
+  "auto_cq": {
+    "_comment": "Automatic CQ search (off unless turned on in the menu or with --auto-cq). Target: VMAF mean >= target_mean and the low_percentile-th percentile frame >= target_low. Videos shorter than min_duration_seconds, and HDR (HLG / PQ / Dolby Vision), use the preset CQ. Search range = preset quality - range_below ... + range_above (hevc-gpu: 24-36). Quality offset and the 4:2:2 bonus are not used when searching.",
+    "target_mean": 95.0,
+    "target_low": 90.0,
+    "low_percentile": 5,
+    "min_duration_seconds": 120,
+    "range_below": 5,
+    "range_above": 7,
+    "segment_seconds": 4,
+    "max_trials": 4,
+    "vmaf_scale_height": 1080,
+    "vmaf_model": "vmaf_v0.6.1",
+    "final_check": true
   }
 }

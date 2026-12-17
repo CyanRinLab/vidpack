@@ -61,6 +61,7 @@ class MediaInfo:
     audio: List[Dict[str, Any]]
     exif: Dict[str, Any] = field(default_factory=dict)
     frame_side_data: List[dict] = field(default_factory=list)
+    bit_rate: int = 0                    # container bit rate, bits/s
 
     # ---- tag lookup ----
     def ff_tag(self, *names: str) -> str:
@@ -176,6 +177,7 @@ def probe_file(path: Path, ffprobe: str, exiftool: Optional[ExifTool] = None) ->
         format_tags=data.get("format", {}).get("tags", {}) or {},
         video=v,
         audio=[s for s in streams if s.get("codec_type") == "audio"],
+        bit_rate=int(to_float(data.get("format", {}).get("bit_rate"))),
     )
     # HDR10 mastering data may live only in the bitstream (SEI) -> read the first frame.
     if info.transfer in ("smpte2084", "arib-std-b67") and not (info.mastering and info.content_light):

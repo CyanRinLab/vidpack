@@ -47,6 +47,11 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "type_rules": [],
     "audio": {"skip_codecs": ["apac"]},
     "metadata": {"exiftool_copy": True, "map_to_xmp": True, "ffmpeg_metadata_tags": "auto"},
+    "logs": {"dir": "logs"},
+    "skip_efficient": {"enabled": True, "hevc_bpp": 0.05, "av1_bpp": 0.04},
+    "auto_cq": {"target_mean": 95.0, "target_low": 90.0, "low_percentile": 5, "min_duration_seconds": 120,
+                "range_below": 5, "range_above": 7, "segment_seconds": 4, "max_trials": 4,
+                "vmaf_scale_height": 1080, "vmaf_model": "vmaf_v0.6.1", "final_check": True},
 }
 
 
@@ -117,6 +122,12 @@ def update_local_settings(patch: Dict[str, Any], path: Optional[Path] = None) ->
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(local)
     return local
+
+
+def logs_dir(settings: Dict[str, Any]) -> Path:
+    """Central history folder (relative = project folder)."""
+    q = Path(settings.get("logs", {}).get("dir", "logs"))
+    return q if q.is_absolute() else PROJECT_DIR / q
 
 
 def default_paths(settings: Dict[str, Any]) -> "tuple[Path, Path]":

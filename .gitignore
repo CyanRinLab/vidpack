@@ -71,3 +71,6 @@ input/*
 !input/.gitkeep
 output/*
 !output/.gitkeep
+
+# Central history (sqlite / csv / error log): personal data, never committed
+logs/
