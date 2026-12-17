@@ -288,8 +288,9 @@ def defaults(settings: Dict[str, Any]) -> Dict[str, Any]:
     return {o["key"]: default_of(o, settings) for o in OPTIONS}
 
 
-def load_state(settings: Dict[str, Any]) -> Dict[str, Any]:
-    """Defaults, overlaid with the remembered choices that are still valid."""
+def load_state(settings: Dict[str, Any], problems: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Defaults, overlaid with the remembered choices that are still valid.
+    Each invalid saved value is reset to its default and described in `problems`."""
     state = defaults(settings)
     saved = settings.get("menu", {}) or {}
     for o in OPTIONS:
@@ -297,7 +298,24 @@ def load_state(settings: Dict[str, Any]) -> Dict[str, Any]:
             v = _coerce(o, saved[o["key"]])
             if valid(o, v):
                 state[o["key"]] = v
+            elif problems is not None:
+                problems.append(f"{o['label']}：保存的值 {saved[o['key']]!r} 无效，已恢复默认（{_plain(o, state)}）")
     return state
+
+
+def _plain(o: Dict[str, Any], state: Dict[str, Any]) -> str:
+    """A value as short text without presets (used in messages)."""
+    v = state[o["key"]]
+    c = choice_of(o, v)
+    if c:
+        return text(c["label"], state)
+    if o["type"] == "qoffset":
+        return f"{v:+d}"
+    if o["type"] == "dir":
+        return v or "默认文件夹"
+    if isinstance(v, float):
+        return f"{v:g}"
+    return str(v)
 
 
 def remembered(state: Dict[str, Any]) -> Dict[str, Any]:

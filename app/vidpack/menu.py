@@ -30,6 +30,12 @@ REQUIREMENTS = APP_DIR / "requirements.txt"
 TEST_SECONDS = options.QUICK_TEST_SECONDS
 BACK = "__back__"            # returned by any prompt when Esc is pressed
 CUSTOM = "__custom__"
+ORIGIN = {
+    "quick": "默认设置（快速开始）",
+    "last": "上次的设置（定制里保存的）",
+    "test": f"上次的设置（定制里保存的），每个文件只压前 {options.QUICK_TEST_SECONDS} 秒，固定用预设参数：AQ 和自动寻找不用",
+    "custom": "定制里的当前设置",
+}
 TYPE_LABEL = {"SDR": "SDR", "HDR": "HDR10", "HLG": "HLG", "DV": "杜比视界", "LOG": "LOG"}
 
 
@@ -163,10 +169,17 @@ class Menu:
     def __init__(self, ui: Ui, settings, presets, tools, encoders, save=update_local_settings):
         self.ui, self.settings, self.presets, self.tools = ui, settings, presets, tools
         self.encoders = encoders
-        self.state = load_state(settings)
+        self.notices: List[str] = []           # shown once above the top menu
+        self.state = options.load_state(settings, self.notices)
         self._save_fn = save
         self.color = ui.interactive
+        before = (self.state["mode"], self.state["codec"])
         self._fix_codec()
+        if (self.state["mode"], self.state["codec"]) != before:
+            self.notices.append(f"上次的编码方式 / 格式（{'/'.join(before)}）这台电脑用不了，"
+                                f"已改为 {self.state['mode']}/{self.state['codec']}")
+        if self.notices:
+            self.save()
 
     def save(self):
         try:
@@ -210,6 +223,11 @@ class Menu:
         while True:
             self.ui.clear()
             self._header()
+            for n in self.notices:
+                print(self._c(WARNING, "注意：" + n))
+            if self.notices:
+                print()
+                self.notices = []
             Choice = self.ui.q.Choice
             choices = [
                 Choice("▶ 快速开始 — 默认设置，预览后开始", value="quick"),
@@ -224,7 +242,7 @@ class Menu:
                 return 0
             last = pick
             if pick in ("quick", "last", "test"):
-                if self.start(self.run_state(pick)) == "exit":
+                if self.start(self.run_state(pick), ORIGIN[pick]) == "exit":
                     return 0
             elif pick == "custom":
                 if self.custom() == "exit":
@@ -267,7 +285,7 @@ class Menu:
                 return None
             last = pick
             if pick == "start":
-                if self.start(dict(self.state, test_seconds=0)) == "exit":
+                if self.start(dict(self.state, test_seconds=0), ORIGIN["custom"]) == "exit":
                     return "exit"
             elif pick == "reset":
                 self.reset()
@@ -421,7 +439,7 @@ class Menu:
         self.ui.select("", [self.ui.q.Choice("返回", value="back")])
 
     # ---- preview -> run -> after
-    def start(self, state=None) -> Optional[str]:
+    def start(self, state=None, origin: str = "") -> Optional[str]:
         state = self.state if state is None else state
         argv = build_argv(state, self.presets)
         args = cli.build_parser().parse_args(argv)
@@ -436,7 +454,7 @@ class Menu:
             self.ui.select("", [self.ui.q.Choice("返回主菜单", value="back")])
             return None
         self.ui.clear()
-        self.show_preview(plan, argv, runner, state)
+        self.show_preview(plan, argv, runner, state, origin)
         n = len(plan.to_encode)
         Choice = self.ui.q.Choice
         choices = ([Choice(f"▶ 开始压缩（{n} 个文件）", value="go")] if n else []) + \
@@ -474,10 +492,12 @@ class Menu:
     def _c(self, level: str, text: str) -> str:
         return f"{cli.COLORS.get(level, '')}{text}{cli.RESET}" if self.color else text
 
-    def show_preview(self, plan, argv: List[str], runner=None, state=None):
+    def show_preview(self, plan, argv: List[str], runner=None, state=None, origin: str = ""):
         state = self.state if state is None else state
         todo, skipped, failed = plan.to_encode, plan.skipped, plan.failed
         print("预览（还没有开始压缩）\n")
+        if origin:
+            print(f"  设置  {origin}")
         print(f"  输入  {plan.in_dir}")
         print(f"  输出  {plan.out_dir}")
         extra = f"   测试模式：只压前 {state['test_seconds']} 秒（预设参数）" if state["test_seconds"] else ""

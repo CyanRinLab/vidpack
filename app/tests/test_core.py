@@ -160,6 +160,10 @@ class TestMenu(unittest.TestCase):
         self.assertEqual((st["mode"], st["quality_offset"], st["test_seconds"], st["input"]), ("gpu", 0, 0, ""))
         self.assertEqual((st["larger"], st["efficient"]), ("keep", "encode"))   # settings.json defaults
         self.assertEqual(st["auto_range_rel"], [-5, 7])                         # saved pair is sorted
+        problems = []
+        menu.options.load_state({"menu": {"mode": "tpu", "quality_offset": 9, "aq": True}}, problems)
+        self.assertEqual(problems, ["编码方式：保存的值 'tpu' 无效，已恢复默认（GPU（NVIDIA NVENC））",
+                                    "质量：保存的值 9 无效，已恢复默认（+0）"])
 
     def test_unavailable_codec_is_avoided(self):
         from vidpack import menu
