@@ -1,0 +1,84 @@
+{
+  "_comment": "vidpack settings. Encoding parameters are in presets.json, not here.",
+
+  "tools": {
+    "_comment": "Empty = look in the bundled tools/ folder, then PATH.",
+    "ffmpeg_dir": "",
+    "exiftool_path": ""
+  },
+
+  "output": {
+    "_comment": "Default output folder = <input folder name> + folder_suffix, next to the input folder. container: mp4 or mov.",
+    "folder_suffix": "_vidpack",
+    "container": "mp4",
+    "discard_larger": false
+  },
+
+  "naming": {
+    "_comment": "Fields: {date} {time} {src} {type}. Duplicates get _2, _3 ... in capture-time order.",
+    "template": "{date}_{time}_{src}_{type}",
+    "date_format": "%y%m%d",
+    "time_format": "%H%M",
+    "omit_sdr": false,
+    "unknown_camera": "CAM",
+    "unknown_source": "UNK",
+    "test_suffix": "_test{n}s"
+  },
+
+  "devices": [
+    {"_comment": "First match wins. 'match' is a case-insensitive substring of make + model (+ encoder / comment)."},
+    {"match": "iPhone", "code": "IPH"},
+    {"match": "iPad", "code": "IPD"},
+    {"match": "X-T5", "code": "XT5"},
+    {"match": "X-T4", "code": "XT4"},
+    {"match": "X-H2S", "code": "XHS"},
+    {"match": "X-H2", "code": "XH2"},
+    {"match": "X-S20", "code": "XS2"},
+    {"match": "X100VI", "code": "X1V"},
+    {"match": "EOS R6m2", "code": "R62"},
+    {"match": "EOS R6 Mark II", "code": "R62"},
+    {"match": "Osmo Nano", "code": "OSN"},
+    {"match": "Osmo Pocket 3", "code": "OP3"},
+    {"match": "Osmo Action", "code": "OSA"}
+  ],
+
+  "make_fallback": {
+    "_comment": "Used when no device above matched but the make is known.",
+    "Apple": "APL",
+    "FUJIFILM": "FUJ",
+    "Canon": "CAN",
+    "SONY": "SNY",
+    "Panasonic": "PAN",
+    "NIKON": "NIK",
+    "DJI": "DJI",
+    "GoPro": "GPR",
+    "samsung": "SAM",
+    "Google": "PIX"
+  },
+
+  "creation_time_is_local": {
+    "_comment": "Device codes whose QuickTime creation_time holds local time instead of UTC. Only used when no better capture time (Apple creationdate, EXIF DateTimeOriginal) exists.",
+    "codes": []
+  },
+
+  "log_detection": [
+    {"_comment": "ExifTool tag (Group1:Name) values that mean log footage. 'values' = any of these; 'not' = anything except these."},
+    {"tag": "FujiFilm:VideoRecordingMode", "values": ["F-log", "F-log2"]},
+    {"tag": "Canon:CanonLogVersion", "not": ["OFF"]}
+  ],
+
+  "type_rules": [
+    {"_comment": "Force a type by folder. 'pattern' is matched against the source path relative to the input folder, with / separators (fnmatch). Example: {\"pattern\": \"*FLOG*/*\", \"type\": \"LOG\"}"}
+  ],
+
+  "audio": {
+    "_comment": "Audio codecs that are dropped (with a warning) instead of copied or converted. apac = iPhone spatial audio.",
+    "skip_codecs": ["apac"]
+  },
+
+  "metadata": {
+    "_comment": "exiftool_copy: run exiftool -tagsFromFile after encoding. map_to_xmp: also copy camera tags into XMP and QuickTime Keys, because MP4 cannot hold EXIF / maker-note groups.",
+    "exiftool_copy": true,
+    "map_to_xmp": true
+  }
+}

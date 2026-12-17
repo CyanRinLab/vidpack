@@ -1,0 +1,86 @@
+"""Load presets.json (encoding parameters) and settings.json (everything else)."""
+from __future__ import annotations
+
+import copy
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+
+def app_dir() -> Path:
+    """Folder that holds presets.json, settings.json and the bundled tools/ folder."""
+    if getattr(sys, "frozen", False):          # packaged build (later)
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+APP_DIR = app_dir()
+
+# Used when settings.json is missing a key, so an older settings file keeps working.
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "tools": {"ffmpeg_dir": "", "exiftool_path": ""},
+    "output": {"folder_suffix": "_vidpack", "container": "mp4", "discard_larger": False},
+    "naming": {
+        "template": "{date}_{time}_{src}_{type}",
+        "date_format": "%y%m%d",
+        "time_format": "%H%M",
+        "omit_sdr": False,
+        "unknown_camera": "CAM",
+        "unknown_source": "UNK",
+        "test_suffix": "_test{n}s",
+    },
+    "devices": [],
+    "make_fallback": {},
+    "creation_time_is_local": {"codes": []},
+    "log_detection": [],
+    "type_rules": [],
+    "audio": {"skip_codecs": ["apac"]},
+    "metadata": {"exiftool_copy": True, "map_to_xmp": True},
+}
+
+
+class ConfigError(Exception):
+    pass
+
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if k.startswith("_"):
+            continue
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        raise ConfigError(f"找不到配置文件：{path}")
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"{path.name} 格式错误（第 {e.lineno} 行）：{e.msg}")
+
+
+def load_presets(path: Optional[Path] = None) -> Dict[str, Any]:
+    path = path or APP_DIR / "presets.json"
+    data = _read_json(path)
+    if "presets" not in data:
+        raise ConfigError(f"{path.name} 里没有 \"presets\"")
+    for key, p in data["presets"].items():
+        for field in ("label", "quality", "args"):
+            if field not in p:
+                raise ConfigError(f"{path.name} 的预设 {key} 缺少 \"{field}\"")
+    data.setdefault("gop_seconds", 2)
+    data.setdefault("audio", {"copy_codecs": [], "fallback_codec": "aac", "fallback_bitrate": "320k"})
+    return data
+
+
+def load_settings(path: Optional[Path] = None) -> Dict[str, Any]:
+    path = path or APP_DIR / "settings.json"
+    if not path.exists():
+        return copy.deepcopy(DEFAULT_SETTINGS)
+    return _deep_merge(DEFAULT_SETTINGS, _read_json(path))
