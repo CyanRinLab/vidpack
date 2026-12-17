@@ -65,3 +65,6 @@ desktop.ini
 test sample/
 test sample_vidpack/
 *_vidpack/
+
+# Settings for this computer only (copy settings.local.example.json)
+settings.local.json

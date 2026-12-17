@@ -2,7 +2,7 @@
   "_comment": "vidpack settings. Encoding parameters are in presets.json, not here.",
 
   "tools": {
-    "_comment": "Empty = look in the bundled tools/ folder, then PATH.",
+    "_comment": "Empty = look in the bundled tools/ folder, then PATH. Put paths for your own computer in settings.local.json (see settings.local.example.json), not here.",
     "ffmpeg_dir": "",
     "exiftool_path": ""
   },

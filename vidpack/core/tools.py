@@ -1,6 +1,6 @@
 """Find ffmpeg / ffprobe / exiftool.
 
-Lookup order: path set in settings.json -> bundled tools/ folder -> PATH.
+Lookup order: path set in settings.local.json / settings.json -> bundled tools/ folder -> PATH.
 """
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ def find_tool(name: str, configured: str = "", required: bool = True) -> Optiona
     if found:
         return found
     if required:
-        raise ToolNotFound(f"找不到 {name}。请安装 FFmpeg，或在 settings.json 的 tools.ffmpeg_dir 里写上它的 bin 文件夹。")
+        raise ToolNotFound(f"找不到 {name}。请安装 FFmpeg，或在 settings.local.json 的 tools.ffmpeg_dir 里写上它的 bin 文件夹。")
     return None
 
 

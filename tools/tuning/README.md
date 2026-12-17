@@ -2,7 +2,7 @@
 
 独立工具，主程序不会调用它，它也**不会修改** `presets.json`：只读取里面的当前参数作为基线，最后打印建议片段，由你决定要不要手动换上。
 
-需要带 libvmaf 的 FFmpeg（例如 gyan.dev 的 full 版）。FFmpeg 的查找顺序：`--ffmpeg-dir` → `settings.json` 的 `tools.ffmpeg_dir` → 项目 `tools/` 文件夹 → PATH。
+需要带 libvmaf 的 FFmpeg（例如 gyan.dev 的 full 版）。FFmpeg 的查找顺序：`--ffmpeg-dir` → `settings.local.json` / `settings.json` 的 `tools.ffmpeg_dir` → 项目 `tools/` 文件夹 → PATH。
 
 > VMAF 对 HDR（PQ/HLG）不准，请用 **SDR** 样片。HDR 样片会给出警告，结果里也会注明。
 

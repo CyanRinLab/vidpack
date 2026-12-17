@@ -1,0 +1,7 @@
+{
+  "_comment": "Copy to settings.local.json (ignored by git) and keep only the keys you change. Values here override settings.json on this computer.",
+  "tools": {
+    "ffmpeg_dir": "C:/path/to/ffmpeg/bin",
+    "exiftool_path": ""
+  }
+}

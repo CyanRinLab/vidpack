@@ -79,8 +79,20 @@ def load_presets(path: Optional[Path] = None) -> Dict[str, Any]:
     return data
 
 
+LOCAL_NAME = "settings.local.json"
+
+
 def load_settings(path: Optional[Path] = None) -> Dict[str, Any]:
+    """Defaults <- settings.json (shared) <- settings.local.json (this computer only, not in git).
+
+    The local file sits next to settings.json and only needs the keys it changes,
+    e.g. {"tools": {"ffmpeg_dir": "C:/ffmpeg/bin"}}.
+    """
     path = path or APP_DIR / "settings.json"
-    if not path.exists():
-        return copy.deepcopy(DEFAULT_SETTINGS)
-    return _deep_merge(DEFAULT_SETTINGS, _read_json(path))
+    data = copy.deepcopy(DEFAULT_SETTINGS)
+    if path.exists():
+        data = _deep_merge(data, _read_json(path))
+    local = path.with_name(LOCAL_NAME)
+    if local.exists():
+        data = _deep_merge(data, _read_json(local))
+    return data

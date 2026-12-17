@@ -111,6 +111,20 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(classify.device_code(make_info({"encoder": "Lavf63.16.100"}), SETTINGS)[0], "UNK")
 
 
+class TestSettings(unittest.TestCase):
+    def test_local_file_overrides_shared(self):
+        import json
+        from vidpack.core.config import load_settings as load
+        with tempfile.TemporaryDirectory() as d:
+            shared, local = Path(d) / "settings.json", Path(d) / "settings.local.json"
+            shared.write_text(json.dumps({"tools": {"ffmpeg_dir": ""}, "naming": {"omit_sdr": True}}), encoding="utf-8")
+            self.assertEqual(load(shared)["tools"]["ffmpeg_dir"], "")
+            local.write_text(json.dumps({"tools": {"ffmpeg_dir": "X:/example/bin"}}), encoding="utf-8")
+            s = load(shared)
+            self.assertEqual(s["tools"]["ffmpeg_dir"], "X:/example/bin")
+            self.assertTrue(s["naming"]["omit_sdr"])          # untouched keys survive
+
+
 class TestManifest(unittest.TestCase):
     def test_done_and_changed(self):
         with tempfile.TemporaryDirectory() as d:

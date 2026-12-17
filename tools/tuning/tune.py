@@ -74,23 +74,24 @@ def run(cmd, **kw):
 
 
 def find_ffmpeg(ffmpeg_dir: str = ""):
-    """--ffmpeg-dir -> settings.json tools.ffmpeg_dir -> tools/ folder -> PATH."""
+    """--ffmpeg-dir -> settings.local.json / settings.json tools.ffmpeg_dir -> tools/ folder -> PATH."""
     dirs = []
     if ffmpeg_dir:
         dirs.append(Path(ffmpeg_dir))
-    try:
-        s = json.loads((ROOT / "settings.json").read_text(encoding="utf-8-sig"))
-        if s.get("tools", {}).get("ffmpeg_dir"):
-            dirs.append(Path(s["tools"]["ffmpeg_dir"]))
-    except (OSError, json.JSONDecodeError):
-        pass
+    for name in ("settings.local.json", "settings.json"):     # local (this computer) first
+        try:
+            s = json.loads((ROOT / name).read_text(encoding="utf-8-sig"))
+            if s.get("tools", {}).get("ffmpeg_dir"):
+                dirs.append(Path(s["tools"]["ffmpeg_dir"]))
+        except (OSError, json.JSONDecodeError):
+            pass
     dirs += [ROOT / "tools", ROOT / "tools" / "ffmpeg" / "bin", ROOT / "tools" / "bin"]
     for d in dirs:
         if (d / f"ffmpeg{EXE}").is_file() and (d / f"ffprobe{EXE}").is_file():
             return str(d / f"ffmpeg{EXE}"), str(d / f"ffprobe{EXE}")
     ff, fp = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if not ff or not fp:
-        die("找不到 ffmpeg/ffprobe。用 --ffmpeg-dir 指定，或在 settings.json 里设置 tools.ffmpeg_dir。")
+        die("找不到 ffmpeg/ffprobe。用 --ffmpeg-dir 指定，或在 settings.local.json 里设置 tools.ffmpeg_dir。")
     return ff, fp
 
 

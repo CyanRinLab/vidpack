@@ -7,10 +7,15 @@
 ## 依赖
 
 - Python 3.10+（Windows 上用 `py -3`）
-- [FFmpeg](https://ffmpeg.org/) 含 ffprobe。查找顺序：`settings.json` 的 `tools.ffmpeg_dir` → 项目 `tools/` 文件夹 → PATH
+- [FFmpeg](https://ffmpeg.org/) 含 ffprobe。查找顺序：`settings.local.json` 的 `tools.ffmpeg_dir` → 项目 `tools/` 文件夹 → PATH
 - [ExifTool](https://exiftool.org/)（可选，强烈建议）：放在 `tools/exiftool/exiftool.exe` 或 PATH。没有时跳过元数据补写，不会中断
 
 除此之外没有任何第三方 Python 包。
+
+## 设置文件
+
+- `settings.json`：通用默认值（文件名模板、设备代码、Log 识别规则等），随仓库提交
+- `settings.local.json`：只属于你这台电脑的设置（例如 FFmpeg 路径），**不进 git**。复制 `settings.local.example.json` 改名后只写需要改的键，会覆盖 `settings.json` 里的同名值
 
 ## 使用
 
