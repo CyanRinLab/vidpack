@@ -108,6 +108,17 @@ def load_settings(path: Optional[Path] = None) -> Dict[str, Any]:
     return data
 
 
+def update_local_settings(patch: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    """Merge `patch` into settings.local.json (created if missing), keeping every other key."""
+    local = (path or APP_DIR / "settings.json").with_name(LOCAL_NAME)
+    data = _read_json(local) if local.exists() else {}
+    data = _deep_merge(data, patch)
+    tmp = local.with_name(local.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(local)
+    return local
+
+
 def default_paths(settings: Dict[str, Any]) -> "tuple[Path, Path]":
     """input/ and output/ used when no folder is given (relative paths = project folder)."""
     p = settings.get("paths", {})

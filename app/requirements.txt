@@ -1,0 +1,3 @@
+# Only the interactive menu (vidpack.cmd / py -3 -m vidpack.menu) needs this.
+# The core engine and the command line use the Python standard library only.
+questionary>=2.0,<3

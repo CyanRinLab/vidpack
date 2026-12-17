@@ -136,6 +136,55 @@ class TestDefaultPaths(unittest.TestCase):
         self.assertEqual((i, o), (Path("X:/in"), PROJECT_DIR / "out2"))
 
 
+class TestMenu(unittest.TestCase):
+    """Menu logic only (no questionary needed): state, argv, saving, encoder availability."""
+
+    def test_menu_choices_become_cli_options(self):
+        from vidpack import cli, menu
+        st = menu.load_state({"menu": {"mode": "cpu", "codec": "av1", "quality_offset": -2, "test_seconds": 20,
+                                       "discard_larger": True, "redo_changed": True,
+                                       "input": "X:/clips", "output": "X:/out"}})
+        opts = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st)))
+        self.assertEqual((opts.mode, opts.codec, opts.quality_offset, opts.test_seconds),
+                         ("cpu", "av1", -2, 20))
+        self.assertEqual((opts.discard_larger, opts.redo_changed), (True, True))
+        self.assertEqual((opts.input_dir, opts.output_dir), (Path("X:/clips"), Path("X:/out")))
+        default = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(menu.load_state({}))))
+        self.assertEqual((default.input_dir, default.output_dir, default.discard_larger), (None, None, False))
+
+    def test_bad_saved_state_falls_back(self):
+        from vidpack import menu
+        st = menu.load_state({"menu": {"mode": "tpu", "quality_offset": 9, "test_seconds": 5, "input": 3},
+                              "output": {"discard_larger": True}})
+        self.assertEqual((st["mode"], st["quality_offset"], st["test_seconds"], st["input"]), ("gpu", 3, 20, ""))
+        self.assertTrue(st["discard_larger"])         # settings.json default when never saved
+
+    def test_unavailable_codec_is_avoided(self):
+        from vidpack import menu
+        enc = {("gpu", "hevc"): None, ("gpu", "av1"): "needs RTX 40", ("cpu", "hevc"): None, ("cpu", "av1"): None}
+        m = menu.Menu.__new__(menu.Menu)
+        m.encoders, m.state = enc, {"mode": "gpu", "codec": "av1"}
+        m._fix_codec()
+        self.assertEqual(m.state, {"mode": "gpu", "codec": "hevc"})
+        m.encoders = {**enc, ("gpu", "hevc"): "no NVIDIA GPU"}
+        m.state = {"mode": "gpu", "codec": "hevc"}
+        m._fix_codec()
+        self.assertEqual(m.state, {"mode": "cpu", "codec": "hevc"})
+
+    def test_saving_keeps_other_local_keys(self):
+        import json
+        from vidpack.core.config import update_local_settings
+        with tempfile.TemporaryDirectory() as d:
+            shared = Path(d) / "settings.json"
+            local = Path(d) / "settings.local.json"
+            local.write_text(json.dumps({"tools": {"ffmpeg_dir": "X:/ff"}}), encoding="utf-8")
+            update_local_settings({"menu": {"mode": "cpu"}}, shared)
+            update_local_settings({"menu": {"codec": "av1"}}, shared)
+            data = json.loads(local.read_text(encoding="utf-8"))
+            self.assertEqual(data, {"tools": {"ffmpeg_dir": "X:/ff"}, "menu": {"mode": "cpu", "codec": "av1"}})
+            self.assertEqual(load_settings(shared)["menu"]["codec"], "av1")
+
+
 class TestManifest(unittest.TestCase):
     def test_done_and_changed(self):
         with tempfile.TemporaryDirectory() as d:

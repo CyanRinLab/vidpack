@@ -71,6 +71,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--test-seconds", type=int, default=0, help=">0：每个文件只压前 N 秒（不记入断点清单）")
     ap.add_argument("--discard-larger", action="store_true", default=None,
                     help="压完不比原文件小就删除输出，并记录下来避免下次重压")
+    ap.add_argument("--keep-larger", dest="discard_larger", action="store_false", default=None,
+                    help="压完比原文件大也保留输出（只警告），覆盖 settings.json 的设置")
     ap.add_argument("--redo-changed", action="store_true",
                     help="已完成的文件如果当时用的编码设置不同，就重新压")
     ap.add_argument("--type", dest="force_type", choices=["SDR", "HDR", "HLG", "DV", "LOG"],
@@ -83,6 +85,15 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--pause", action="store_true", help="结束后等按任意键再关闭窗口（双击 .cmd 用）")
     ap.add_argument("--version", action="version", version=f"vidpack {__version__}")
     return ap
+
+
+def options_from_args(args: argparse.Namespace) -> JobOptions:
+    """Command-line arguments -> engine options. The menu goes through here too."""
+    return JobOptions(
+        input_dir=args.input, output_dir=args.output, mode=args.mode, codec=args.codec,
+        quality_offset=args.quality_offset, test_seconds=max(0, args.test_seconds),
+        discard_larger=args.discard_larger, redo_changed=args.redo_changed,
+        force_type=args.force_type, dry_run=args.dry_run)
 
 
 def _prepare_console():
@@ -137,11 +148,7 @@ def _main(args) -> int:
                 print(f"{b.label} {codec}: {status}")
         return 0
 
-    opts = JobOptions(
-        input_dir=args.input, output_dir=args.output, mode=args.mode, codec=args.codec,
-        quality_offset=args.quality_offset, test_seconds=max(0, args.test_seconds),
-        discard_larger=args.discard_larger, redo_changed=args.redo_changed,
-        force_type=args.force_type, dry_run=args.dry_run)
+    opts = options_from_args(args)
     cancel = CancelToken()
     runner = BatchRunner(opts, settings, presets, tools, Reporter(console), cancel)
     try:

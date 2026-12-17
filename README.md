@@ -8,19 +8,43 @@
 vidpack/
 ├─ input/            把要压缩的视频放这里（可以有子文件夹）
 ├─ output/           压缩结果、CSV 报告、续跑清单
-├─ 压缩_GPU.cmd      双击：处理 input/ → output/（NVIDIA 显卡，快）
-├─ 压缩_CPU.cmd      双击：同上，用 CPU（体积最小，很慢）
-├─ 快速测试.cmd      双击：同上，每个文件只压前 20 秒，先看效果
+├─ vidpack.cmd       双击：菜单（推荐）
+├─ 压缩_GPU.cmd      快捷方式：直接处理 input/ → output/（NVIDIA 显卡，快）
+├─ 压缩_CPU.cmd      快捷方式：同上，用 CPU（体积最小，很慢）
+├─ 快速测试.cmd      快捷方式：同上，每个文件只压前 20 秒，先看效果
 └─ app/              程序、配置和工具
 ```
 
 1. 把视频放进 `input/`
-2. 双击 `压缩_GPU.cmd`
-3. 跑完窗口会停住，显示汇总：成功、跳过、失败，本次和累计节省了多少空间。按任意键关闭
+2. 双击 `vidpack.cmd`，用 ↑↓ 选择、回车确认、Esc 返回上一级
+3. 选“开始压缩”，先看预览（要压几个、跳过几个、每个文件的新名字、类型、编码器和质量值），确认后才开始
+4. 跑完显示汇总：成功、跳过、失败，本次和累计节省了多少空间。然后可以打开输出文件夹、回主菜单或退出
+
+### 菜单里能改的设置
+
+| 设置 | 选项 |
+|---|---|
+| 编码方式 | GPU（NVIDIA NVENC）/ CPU |
+| 编码格式 | HEVC / AV1（这台电脑用不了的会标成不可用） |
+| 质量偏移 | −3 到 +3，越小越清晰、体积越大，旁边显示实际的 CQ / CRF 值 |
+| 快速测试 | 关 / 只压前 20 秒 |
+| 压完比原文件大时 | 保留并警告 / 丢弃 |
+| 改了设置后已完成的文件 | 跳过 / 重压 |
+| 输入、输出文件夹 | 默认 `input/` 和 `output/`，也可以输入别的路径 |
+
+菜单会记住上次的选择（存在 `app/settings.local.json` 的 `menu` 里）。菜单只是外壳：每个选项都转成和命令行一样的参数，预览里会显示等效命令。
+
+菜单需要一个 Python 包 [questionary](https://pypi.org/project/questionary/)，第一次用前装一次（没装时双击 `vidpack.cmd` 也会提示）：
+
+```powershell
+py -3 -m pip install -r app\requirements.txt
+```
+
+不想装的话，三个快捷方式 `.cmd` 不需要它：双击直接按默认设置处理 `input/` → `output/`，跑完停在窗口里显示汇总，按任意键关闭。
 
 - 原视频**绝不修改、绝不删除**。`output/` 里的子文件夹结构和 `input/` 一样
-- 可以随时再双击：已经压过的文件按 `output/vidpack_manifest.json` 跳过，只压新放进来的
-- 也可以把任意文件夹**拖到** `.cmd` 上：结果放在那个文件夹旁边的 `<名>_vidpack`
+- 可以随时再运行：已经压过的文件按 `output/vidpack_manifest.json` 跳过，只压新放进来的
+- 也可以把任意文件夹**拖到**快捷方式 `.cmd` 上：结果放在那个文件夹旁边的 `<名>_vidpack`
 
 ## 依赖
 
@@ -28,7 +52,7 @@ vidpack/
 - [FFmpeg](https://ffmpeg.org/) 含 ffprobe。查找顺序：`app/settings.local.json` 的 `tools.ffmpeg_dir` → `app/tools/` 文件夹 → PATH
 - [ExifTool](https://exiftool.org/)（可选，强烈建议）：放在 `app/tools/exiftool/exiftool.exe` 或 PATH。没有时跳过元数据补写，不会中断
 
-除此之外没有任何第三方 Python 包。
+核心引擎和命令行只用 Python 标准库；只有菜单（`vidpack.cmd`）需要 questionary（见 `app/requirements.txt`）。
 
 ## 设置文件（在 app/ 里）
 
@@ -47,6 +71,7 @@ py -3 -m vidpack --mode cpu                             # x265，体积最小但
 py -3 -m vidpack --codec av1                            # NVENC AV1（RTX 40 系及以后）
 py -3 -m vidpack --dry-run                              # 只看文件名计划
 py -3 -m vidpack --check                                # 检查工具和 GPU 编码器
+py -3 -m vidpack.menu                                   # 菜单（和双击 vidpack.cmd 一样）
 ```
 
 | 选项 | 说明 |
@@ -56,6 +81,7 @@ py -3 -m vidpack --check                                # 检查工具和 GPU �
 | `--discard-larger` | 压完不比原文件小就删除输出，并记录下来，下次不再压 |
 | `--redo-changed` | 已完成的文件如果当时的编码设置不同，就重新压（默认跳过） |
 | `--type LOG` | 强制所有文件的类型（识别不了的 Log 素材）；也可以在 `settings.json` 的 `type_rules` 里按文件夹指定 |
+| `--keep-larger` | 压完比原文件大也保留（只警告），覆盖 `settings.json` 的默认值 |
 | `--pause` | 结束后等按任意键再关闭窗口（`.cmd` 用） |
 
 ## 编码参数（app/presets.json）

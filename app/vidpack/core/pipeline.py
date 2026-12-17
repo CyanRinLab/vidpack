@@ -8,12 +8,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from . import backends, metadata
 from .classify import Classification, classify
 from .config import default_paths, load_presets, load_settings
-from .events import (ST_CANCELLED, ST_FAILED, ST_LARGER, ST_OK, ST_SKIPPED, BatchFinished, BatchPlanned,
+from .events import (ERROR, WARNING, ST_CANCELLED, ST_FAILED, ST_LARGER, ST_OK, ST_SKIPPED, BatchFinished, BatchPlanned,
                      BatchSummary, CancelToken, Event, FileFinished, FileProgress, FileResult, FileStarted,
                      LogEvent, Reporter)
 from .exiftool import ExifTool
@@ -52,6 +52,35 @@ class Item:
     out_rel: str = ""                    # relative to output dir, posix, with extension
     prev: Optional[dict] = None          # previous manifest entry for this source
     result: Optional[FileResult] = None  # set when the item is already decided (skip / probe error)
+    quality: int = 0                     # final quality value (preset + 4:2:2 bonus + offset)
+    bonus: int = 0
+    encoder_label: str = ""              # e.g. "NVENC HEVC CQ 29"
+
+
+@dataclass
+class Plan:
+    """What a run would do, before anything is encoded. BatchRunner.plan() makes it,
+    a shell may show it, and BatchRunner.run(plan) carries it out."""
+    in_dir: Path
+    out_dir: Path
+    backend_label: str
+    preset_key: str
+    total: int
+    items: List[Item]
+    manifest: Manifest
+    messages: List[LogEvent] = field(default_factory=list)   # warnings / errors raised while planning
+
+    @property
+    def to_encode(self) -> List[Item]:
+        return [it for it in self.items if it.result is None]
+
+    @property
+    def skipped(self) -> List[Item]:
+        return [it for it in self.items if it.result is not None and it.result.status == ST_SKIPPED]
+
+    @property
+    def failed(self) -> List[Item]:
+        return [it for it in self.items if it.result is not None and it.result.status == ST_FAILED]
 
 
 def default_output_dir(input_dir: Path, settings: Dict) -> Path:
@@ -130,9 +159,8 @@ class BatchRunner:
         self._proc: Optional[subprocess.Popen] = None
 
     # ------------------------------------------------------------------ run
-    def run(self) -> BatchSummary:
+    def _resolve_dirs(self) -> Tuple[Path, Path]:
         opt = self.opt
-        start = monotonic()
         def_in, def_out = default_paths(self.settings)
         if opt.input_dir:
             in_dir = Path(opt.input_dir).resolve()
@@ -146,6 +174,34 @@ class BatchRunner:
         out_dir = Path(opt.output_dir).resolve() if opt.output_dir else fallback_out
         if out_dir == in_dir:
             raise ValueError("输出文件夹不能和输入文件夹相同")
+        return in_dir, out_dir
+
+    def plan(self) -> Plan:
+        """Scan, probe, classify and name everything without encoding or writing anything.
+        Warnings raised on the way are kept in Plan.messages (and also emitted as usual)."""
+        in_dir, out_dir = self._resolve_dirs()
+        self.in_dir, self.out_dir = in_dir, out_dir
+        collected: List[LogEvent] = []
+
+        def grab(ev: Event):
+            if isinstance(ev, LogEvent) and ev.level in (WARNING, ERROR):
+                collected.append(ev)
+        self.rep.subscribe(grab)
+        try:
+            plan = self._make_plan(in_dir, out_dir)
+        finally:
+            self.rep.unsubscribe(grab)
+        plan.messages = collected
+        return plan
+
+    def run(self, plan: Optional[Plan] = None) -> BatchSummary:
+        """Carry out a plan from plan(), or plan and run in one go."""
+        opt = self.opt
+        start = monotonic()
+        if plan is not None:
+            in_dir, out_dir = plan.in_dir, plan.out_dir
+        else:
+            in_dir, out_dir = self._resolve_dirs()
         self.in_dir, self.out_dir = in_dir, out_dir
         stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
 
@@ -155,7 +211,7 @@ class BatchRunner:
             sink = LogFileSink(out_dir / f"vidpack_log_{stamp}.txt")
             self.rep.subscribe(sink)
         try:
-            summary = self._run(in_dir, out_dir, stamp)
+            summary = self._run(in_dir, out_dir, stamp, plan)
         finally:
             if sink:
                 self.rep.unsubscribe(sink)
@@ -164,21 +220,16 @@ class BatchRunner:
         summary.log_file = sink.path if sink else None
         return summary
 
-    def _run(self, in_dir: Path, out_dir: Path, stamp: str) -> BatchSummary:
-        opt, rep = self.opt, self.rep
-        rep.info(f"输入   : {in_dir}")
-        rep.info(f"输出   : {out_dir}")
-        rep.info(f"ffmpeg : {self.tools.ffmpeg} ({self.tools.ffmpeg_version})")
-        if self.et.available:
-            rep.info(f"exiftool: {self.tools.exiftool}")
-        else:
-            rep.warning("找不到 exiftool：跳过元数据补写（tools/exiftool/exiftool.exe 或 PATH）。")
+    def _quality(self, cls: Classification) -> Tuple[int, int]:
+        bonus = self.preset.get("bonus_422", 0) if cls.chroma in ("422", "444") else 0
+        return self.preset["quality"] + bonus + self.opt.quality_offset, bonus
 
+    def _make_plan(self, in_dir: Path, out_dir: Path) -> Plan:
+        opt, rep = self.opt, self.rep
         backend, self.preset_key = backends.select_backend(opt.mode, opt.codec, self.tools, self.presets, rep.warning)
+        self.backend = backend
         self.preset = self.presets["presets"][self.preset_key]
         self.settings_key = f"{self.preset_key} q{self.preset['quality']}{opt.quality_offset:+d}"
-        rep.info(f"编码   : {backend.label} / {self.preset_key}  质量偏移 {opt.quality_offset:+d}"
-                 + (f"  测试模式：每个文件只压前 {opt.test_seconds} 秒" if opt.test_seconds else ""))
 
         files = scan(in_dir, out_dir)
         manifest = Manifest(out_dir)
@@ -201,7 +252,6 @@ class BatchRunner:
             items.append(it)
 
         todo = [it for it in items if it.result is None]
-        rep.info(f"视频   : 共 {len(files)} 个，本次要压 {len(todo)} 个，已完成跳过 {len(items) - len(todo)} 个")
         for it in todo:
             if self.cancel.cancelled:
                 break
@@ -209,19 +259,43 @@ class BatchRunner:
                 it.info = probe_file(it.src, self.tools.ffprobe, self.et)
                 it.cls = classify(it.info, self.settings, it.rel, opt.force_type)
                 it.when = capture_time(it.info, it.cls.device_code, self.settings)
+                it.quality, it.bonus = self._quality(it.cls)
+                it.encoder_label = self.preset["label"].format(q=it.quality)
             except (ProbeError, OSError, ValueError) as e:
                 it.result = FileResult(it.src, it.rel, in_size=it.stat.st_size, status=ST_FAILED,
                                        notes=[f"无法读取：{e}"])
                 rep.error(f"{it.rel}: 无法读取（{e}）")
         self._assign_names([it for it in todo if it.result is None], manifest, out_dir)
+        return Plan(in_dir, out_dir, backend.label, self.preset_key, len(files), items, manifest)
 
-        to_encode = [it for it in todo if it.result is None]
-        rep.emit(BatchPlanned(len(files), len(to_encode), len(items) - len(todo)))
+    def _run(self, in_dir: Path, out_dir: Path, stamp: str, plan: Optional[Plan]) -> BatchSummary:
+        opt, rep = self.opt, self.rep
+        rep.info(f"输入   : {in_dir}")
+        rep.info(f"输出   : {out_dir}")
+        rep.info(f"ffmpeg : {self.tools.ffmpeg} ({self.tools.ffmpeg_version})")
+        if self.et.available:
+            rep.info(f"exiftool: {self.tools.exiftool}")
+        else:
+            rep.warning("找不到 exiftool：跳过元数据补写（tools/exiftool/exiftool.exe 或 PATH）。")
+
+        if plan is None:
+            plan = self._make_plan(in_dir, out_dir)
+        else:
+            for ev in plan.messages:          # shown in the preview; repeat them for the log file
+                rep.emit(ev)
+        manifest, items = plan.manifest, plan.items
+        rep.info(f"编码   : {plan.backend_label} / {plan.preset_key}  质量偏移 {opt.quality_offset:+d}"
+                 + (f"  测试模式：每个文件只压前 {opt.test_seconds} 秒" if opt.test_seconds else ""))
+        to_encode = plan.to_encode
+        n_skip = len(plan.skipped)
+        rep.info(f"视频   : 共 {plan.total} 个，本次要压 {len(to_encode)} 个，已完成跳过 {n_skip} 个"
+                 + (f"，无法读取 {len(plan.failed)} 个" if plan.failed else ""))
+        rep.emit(BatchPlanned(plan.total, len(to_encode), n_skip))
 
         if opt.dry_run:
             for it in to_encode:
                 rep.info(f"{it.rel}  ->  {it.out_rel}   [{it.cls.type}, {it.cls.device_code}, "
-                         f"{it.when.source}: {it.when.iso()}]")
+                         f"{it.encoder_label}, {it.when.source}: {it.when.iso()}]")
                 for n in it.cls.notes:
                     rep.info(f"    {n}")
             return BatchSummary([], 0, out_dir)
@@ -310,8 +384,7 @@ class BatchRunner:
         res.notes += cls.notes
 
         # ---- video ----
-        bonus = self.preset.get("bonus_422", 0) if cls.chroma in ("422", "444") else 0
-        q = self.preset["quality"] + bonus + opt.quality_offset
+        q, bonus = it.quality, it.bonus
         gop = max(1, round(info.fps * self.presets.get("gop_seconds", 2)))
         v_args = [str(a).format(q=q, gop=gop) for a in self.preset["args"]]
         res.encoder = self.preset["label"].format(q=q)
