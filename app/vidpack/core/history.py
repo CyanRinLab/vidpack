@@ -42,12 +42,13 @@ COLUMNS: List[Tuple[str, str]] = [
     ("needs_eye_check", "需肉眼检查"),
     ("full_mean", "整片校验VMAF平均"), ("full_p5", "整片校验第5百分位"),
     ("full_worst", "整片校验最低3帧(分数@原片时间)"), ("full_seconds", "整片校验耗时(秒)"),
+    ("check_trigger", "整片校验触发(时间、低分帧占比)"), ("check_q_before", "降档前CQ"), ("check_steps", "降了几档"),
     ("out_bytes", "输出大小(字节)"), ("ratio", "压缩率"), ("seconds", "耗时(秒)"),
     ("status", "状态"), ("test_seconds", "测试秒数"), ("notes", "备注"),
     ("vidpack_version", "vidpack版本"), ("ffmpeg_version", "FFmpeg版本"), ("gpu", "显卡"), ("driver", "显卡驱动"),
     ("class_key", "素材类别"),
 ]
-INT_COLS = {"iso", "bit_depth", "width", "height", "src_kbps", "src_bytes", "base_q", "offset", "final_q", "trial_count",
+INT_COLS = {"check_q_before", "check_steps", "iso", "bit_depth", "width", "height", "src_kbps", "src_bytes", "base_q", "offset", "final_q", "trial_count",
             "out_bytes", "aq", "auto_cq", "test_seconds"}
 REAL_COLS = {"src_bpp", "fps", "duration_s", "target_mean", "target_p5", "best_trial_mean", "best_trial_low",
              "ratio", "seconds", "search_seconds", "full_mean", "full_p5", "full_seconds"}

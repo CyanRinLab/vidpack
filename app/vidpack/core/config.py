@@ -52,7 +52,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "auto_cq": {"target_mean": 93.0, "target_p5": 90.0, "low_percentile": 5, "min_duration_seconds": 0,
                 "range_below": 5, "range_above": 7, "segment_seconds": 4,
                 "vmaf_scale_height": 1080, "vmaf_model": "vmaf_v0.6.1",
-                "eye_check_below": 85.0},
+                "eye_check_below": 85.0, "full_check_min_seconds": 60, "low_frame_vmaf": 87.0,
+                "low_frame_share": 0.3, "low_frame_window_seconds": 1.0, "max_step_down": 2},
 }
 
 

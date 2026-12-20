@@ -49,7 +49,10 @@ class JobOptions:
     target_mean: Optional[float] = None   # None = settings auto_cq.*
     target_p5: Optional[float] = None
     auto_min_seconds: Optional[float] = None
-    full_check: bool = False              # after an auto CQ encode: VMAF of the whole file, every 5th frame
+    full_check: bool = True               # after an auto CQ encode: whole-file VMAF, step down when needed
+    full_check_min_seconds: Optional[float] = None   # None = settings auto_cq.*
+    low_frame_vmaf: Optional[float] = None
+    low_frame_share: Optional[float] = None
     auto_range: Optional[Tuple[int, int]] = None   # None = preset quality - range_below .. + range_above
 
 
@@ -299,6 +302,13 @@ class BatchRunner:
             "scale": int(ac.get("vmaf_scale_height", 1080)) or None, "model": ac.get("vmaf_model", "vmaf_v0.6.1"),
             "eye_below": float(ac.get("eye_check_below", 85)),
             "full_check": bool(opt.full_check),
+            "full_min": float(opt.full_check_min_seconds if opt.full_check_min_seconds is not None
+                              else ac.get("full_check_min_seconds", 60)),
+            "low_vmaf": float(opt.low_frame_vmaf if opt.low_frame_vmaf is not None else ac.get("low_frame_vmaf", 87)),
+            "low_share": float(opt.low_frame_share if opt.low_frame_share is not None
+                               else ac.get("low_frame_share", 0.3)),
+            "low_window": float(ac.get("low_frame_window_seconds", 1.0)),
+            "max_down": max(0, int(ac.get("max_step_down", 2))),
         }
         c = self.auto_cfg
         self.settings_key = (f"{self.preset_key} q{base}{opt.quality_offset:+d}" + (" aq" if self.aq_applied else "")
@@ -595,7 +605,8 @@ class BatchRunner:
         if it.q_plan == "auto":
             try:
                 search, segs, secs, reuse = self._search_q(it, gop, color_args, keep_whole=not vf)
-                check.update(segments=segs, search_seconds=secs)
+                check.update(segments=segs, search_seconds=secs, gop=gop, color_args=color_args,
+                             search_trials=search.trials)
                 q, bonus = search.q, 0
                 bt = search.best_trial
                 c = self.auto_cfg
@@ -637,30 +648,35 @@ class BatchRunner:
             res.notes.append(f"需肉眼检查：{check['eye']}")
         res.quality = q
         res.encoder = self._label(q)
-        v_args = [str(a).format(q=q, gop=gop) for a in self.v_template]
-
         comment = f"Original filename: {it.src.name}"
-        cmd = [self.tools.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-nostats",
-               "-progress", "pipe:1", "-y"]
-        if reuse is not None:
-            # the chosen whole-file trial already is the video: copy it, take audio and metadata from the source
-            cmd += ["-i", str(reuse), "-noautorotate", "-i", str(it.src), "-map", "0:v:0"]
-            cmd += [m.replace("0:", "1:", 1) if m.startswith("0:") else m for m in a_maps]
-            cmd += ["-c:v", "copy"] + a_args + ["-map_metadata", "1", "-metadata", f"comment={comment}"]
-        else:
-            cmd += ["-noautorotate", "-i", str(it.src)]
-            if opt.test_seconds:
-                cmd += ["-t", str(opt.test_seconds)]
-            cmd += ["-map", f"0:{v['index']}"] + a_maps
-            if vf:
-                cmd += ["-vf", vf]
-            cmd += v_args + color_args + a_args + ["-fps_mode", "passthrough", "-map_metadata", "0",
-                                                  "-metadata", f"comment={comment}"]
-        for k in info.format_tags:                 # drop language variants like comment-eng
-            if k.lower().startswith("comment-"):
-                cmd += ["-metadata", f"{k}="]
-        cmd += ["-movflags", "+faststart" + ("+use_metadata_tags" if self._ffmpeg_keys() else ""),
-                "-f", CONTAINER_FORMAT[self.container], str(tmp_path)]
+
+        def make_cmd(qq: int, reuse_: Optional[Path]) -> List[str]:
+            """The whole encode command at quality qq (also used for a step-down re-encode)."""
+            v_args = [str(a).format(q=qq, gop=gop) for a in self.v_template]
+            cmd = [self.tools.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-nostats",
+                   "-progress", "pipe:1", "-y"]
+            if reuse_ is not None:
+                # the chosen whole-file trial already is the video: copy it, take audio and metadata from the source
+                cmd += ["-i", str(reuse_), "-noautorotate", "-i", str(it.src), "-map", "0:v:0"]
+                cmd += [m.replace("0:", "1:", 1) if m.startswith("0:") else m for m in a_maps]
+                cmd += ["-c:v", "copy"] + a_args + ["-map_metadata", "1", "-metadata", f"comment={comment}"]
+            else:
+                cmd += ["-noautorotate", "-i", str(it.src)]
+                if opt.test_seconds:
+                    cmd += ["-t", str(opt.test_seconds)]
+                cmd += ["-map", f"0:{v['index']}"] + a_maps
+                if vf:
+                    cmd += ["-vf", vf]
+                cmd += v_args + color_args + a_args + ["-fps_mode", "passthrough", "-map_metadata", "0",
+                                                      "-metadata", f"comment={comment}"]
+            for k in info.format_tags:                 # drop language variants like comment-eng
+                if k.lower().startswith("comment-"):
+                    cmd += ["-metadata", f"{k}="]
+            cmd += ["-movflags", "+faststart" + ("+use_metadata_tags" if self._ffmpeg_keys() else ""),
+                    "-f", CONTAINER_FORMAT[self.container], str(tmp_path)]
+            return cmd
+
+        cmd = make_cmd(q, reuse)
 
         expect = min(opt.test_seconds, info.duration) if opt.test_seconds and info.duration else info.duration
         t0 = monotonic()
@@ -709,7 +725,11 @@ class BatchRunner:
         # ---- checks ----
         self._verify(it, out_path, expect, res)
         if search is not None:
-            self._after_auto(it, out_path, res, check)
+            new_q = self._full_check(it, out_path, res, check)
+            if new_q is not None:
+                self._reencode(it, idx, q, new_q, make_cmd(new_q, None), tmp_path, out_path, comment, expect,
+                               res, check)
+            self._eye_shots(it, out_path, check)
 
         out_size = out_path.stat().st_size
         in_size = it.stat.st_size
@@ -847,36 +867,10 @@ class BatchRunner:
         keep_dir = Path(tempfile.mkdtemp(prefix="vidpack_whole_")) if whole else None
         with tempfile.TemporaryDirectory(prefix="vidpack_cq_") as work:
             def measure(q: int) -> quality.Trial:
-                if self.cancel.cancelled:
-                    raise KeyboardInterrupt
-                t0, frames, size, results = monotonic(), [], 0, []
-                v_args = [str(a).format(q=q, gop=gop) for a in self.v_template]
-                for i, g in enumerate(segs):
-                    seg = Path(work) / f"q{q}_{i}.mp4"
-                    cut = [] if g.kind == "整片" else ["-ss", f"{g.start:.3f}", "-t", f"{g.length:g}"]
-                    cmd = [self.tools.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
-                           "-noautorotate", *cut, "-i", str(it.src), "-map", f"0:{vidx}", *v_args, *color_args,
-                           "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-f", "mp4", str(seg)]
-                    r = run_tool(cmd, cancel=self.cancel)
-                    if r.returncode != 0 or not seg.exists():
-                        raise RuntimeError("试编码失败：" + (quality.first_error(r.stderr) or f"exit {r.returncode}"))
-                    size += seg.stat().st_size
-                    vm = quality.vmaf(self.tools.ffmpeg, seg, it.src, Path(work), ref_args=cut, model=c["model"],
-                                      scale_height=c["scale"], tag=f"q{q}_{i}", cancel=self.cancel)
-                    if keep_dir is not None:
-                        seg.replace(keep_dir / f"q{q}.mp4")
-                    else:
-                        seg.unlink()
-                    if not vm.frames:
-                        raise RuntimeError(f"VMAF 没有算出任何帧（{g.kind}）")
-                    results.append(quality.SegResult(g.kind, g.start, vm.mean, vm.low(c["pct"]),
-                                                     [(g.start + n / fps, v) for n, v in vm.worst(3)]))
-                    frames += vm.frames
-                vr = quality.VmafResult(frames)
-                t = quality.Trial(q, vr.mean, vr.low(c["pct"]), size, monotonic() - t0, results)
+                t = self._trial(it, segs, q, gop, color_args, Path(work), keep_dir)
                 ok = t.margin(c["target_mean"], c["target_p5"]) >= 0
                 rep.info(f"    试 {self.q_word} {q}：{'达标' if ok else '未达标'}（{t.seconds:.0f} 秒）  "
-                         + "  ".join(f"{x.kind} {x.mean:.2f}/{x.low:.2f}" for x in results))
+                         + "  ".join(f"{x.kind} {x.mean:.2f}/{x.low:.2f}" for x in t.segments))
                 return t
 
             try:
@@ -897,6 +891,52 @@ class BatchRunner:
                 reuse = None
         return result, segs, monotonic() - t_start, reuse
 
+    def _trial(self, it: Item, segs: List[quality.Segment], q: int, gop: int, color_args: List[str], work: Path,
+               keep_dir: Optional[Path] = None, known: Optional[Dict[str, quality.SegResult]] = None) -> quality.Trial:
+        """Encode each segment at q exactly like the real encode and measure it with VMAF.
+        known: results already measured at this q (by kind), reused instead of encoding again.
+        A 校验点 segment also gets its low-frame spots (whole-file check rule)."""
+        c, fps, vidx = self.auto_cfg, it.info.fps or 30.0, it.info.video["index"]
+        t0, frames, size, results = monotonic(), [], 0, []
+        v_args = [str(a).format(q=q, gop=gop) for a in self.v_template]
+        for i, g in enumerate(segs):
+            if self.cancel.cancelled:
+                raise KeyboardInterrupt
+            if known and g.kind in known:
+                results.append(known[g.kind])
+                continue
+            seg = work / f"q{q}_{i}_{g.kind}.mp4"
+            cut = [] if g.kind == "整片" else ["-ss", f"{g.start:.3f}", "-t", f"{g.length:g}"]
+            cmd = [self.tools.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+                   "-noautorotate", *cut, "-i", str(it.src), "-map", f"0:{vidx}", *v_args, *color_args,
+                   "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-f", "mp4", str(seg)]
+            r = run_tool(cmd, cancel=self.cancel)
+            if r.returncode != 0 or not seg.exists():
+                raise RuntimeError("试编码失败：" + (quality.first_error(r.stderr) or f"exit {r.returncode}"))
+            size += seg.stat().st_size
+            vm = quality.vmaf(self.tools.ffmpeg, seg, it.src, work, ref_args=cut, model=c["model"],
+                              scale_height=c["scale"], tag=f"q{q}_{i}", cancel=self.cancel)
+            if keep_dir is not None:
+                seg.replace(keep_dir / f"q{q}.mp4")
+            else:
+                seg.unlink()
+            if not vm.frames:
+                raise RuntimeError(f"VMAF 没有算出任何帧（{g.kind}）")
+            sr = quality.SegResult(g.kind, g.start, vm.mean, vm.low(c["pct"]),
+                                   [(g.start + n / fps, v) for n, v in vm.worst(3)])
+            if g.kind == "校验点":
+                sr.spots = quality.low_frame_spots(vm.frames, fps, c["low_vmaf"], c["low_share"], c["low_window"],
+                                                   offset=g.start)
+            results.append(sr)
+            frames += vm.frames
+        pool = [x for x in results]
+        vr_mean = sum(x.mean for x in pool) / len(pool) if pool else 0.0
+        vr_low = min((x.low for x in pool), default=0.0)
+        if frames and not known:
+            vr = quality.VmafResult(frames)
+            vr_mean, vr_low = vr.mean, vr.low(c["pct"])
+        return quality.Trial(q, vr_mean, vr_low, size, monotonic() - t0, results)
+
     def _limit_text(self, search) -> str:
         """Which segment kept the CQ from going higher, e.g. "卡住的：CQ 31 最暗 第5百分位 89.20"."""
         c, w = self.auto_cfg, self.q_word
@@ -907,54 +947,163 @@ class BatchRunner:
         what = (f"第{c['pct']:g}百分位 {g.low:.2f}" if lack_low <= lack_mean else f"平均 {g.mean:.2f}")
         return f"卡住的：{w} {search.limit_q} {g.kind} {what}"
 
-    def _after_auto(self, it: Item, out_path: Path, res: FileResult, check: Dict[str, Any]):
-        """After an auto CQ encode: the optional whole-file check, then comparison screenshots
-        when something needs a look. Never changes the file."""
-        c, rep = self.auto_cfg, self.rep
+    def full_check_applies(self, it: Item, check: Dict[str, Any]) -> bool:
+        c = self.auto_cfg
+        segs = check.get("segments") or []
+        return (bool(c["full_check"]) and it.info.duration >= c["full_min"]
+                and not (len(segs) == 1 and segs[0].kind == "整片"))
+
+    def _full_check(self, it: Item, out_path: Path, res: FileResult, check: Dict[str, Any]) -> Optional[int]:
+        """Whole-file VMAF of the finished file (every frame). When a 1-second window has too many low
+        frames, its worst stretch becomes a 6th sample segment and the q steps down (see
+        quality.step_down) until all 6 segments pass and the 6th has no such window.
+        Returns the q to encode again with, or None (keep the file)."""
+        c, rep, w = self.auto_cfg, self.rep, self.q_word
+        if not self.full_check_applies(it, check):
+            if c["full_check"]:
+                why = "用整片当样片，已经整片测过" if len(check.get("segments") or []) == 1 \
+                    else f"短于 {c['full_min']:g} 秒"
+                rep.info(f"  整片校验：跳过（{why}）")
+            return None
         fps = it.info.fps or 30.0
-        if c["full_check"]:
-            t0 = monotonic()
-            try:
-                with tempfile.TemporaryDirectory(prefix="vidpack_full_") as work:
-                    vm = quality.vmaf(self.tools.ffmpeg, out_path, it.src, Path(work), model=c["model"],
-                                      scale_height=c["scale"], tag="full", cancel=self.cancel)
-                if not vm.frames:
-                    raise RuntimeError("VMAF 没有算出任何帧")
-                full = dict(mean=vm.mean, low=vm.low(c["pct"]), frames=len(vm.frames),
-                            worst=[(n / fps, v) for n, v in vm.worst(3)], seconds=monotonic() - t0)
-                check["full"] = full
-                rep.info(f"  整片校验（逐帧，{full['frames']} 帧，{_fmt_time(full['seconds'])}）："
-                         f"VMAF 平均 {full['mean']:.2f} / 第{c['pct']:g}百分位 {full['low']:.2f}；最低 "
-                         + "、".join(f"{v:.2f}（{_fmt_mmss_ms(t)}）" for t, v in full["worst"]))
-                below = []
-                if full["mean"] < c["target_mean"] or full["low"] < c["target_p5"]:
-                    below.append(f"整片 {full['mean']:.2f}/{full['low']:.2f} 低于目标")
-                if full["worst"] and full["worst"][0][1] < c["eye_below"]:
-                    below.append(f"整片最低帧 {full['worst'][0][1]:.2f}（{_fmt_mmss_ms(full['worst'][0][0])}）"
-                                 f"低于 {c['eye_below']:g}")
-                if below:
-                    msg = "，".join(below)
-                    check["eye"] = (check["eye"] + "；" + msg) if check.get("eye") else msg
-                    rep.warning(f"  需肉眼检查：{msg}（只是提示，不重压）")
-                    res.notes.append(f"需肉眼检查：{msg}")
-            except Cancelled:
-                rep.info("  已停止：跳过整片校验（这个文件已经压完，保留）")
-                return
-            except (RuntimeError, OSError, ValueError) as e:
-                rep.warning(f"  整片校验失败：{e}")
-        if check.get("eye"):
-            times = [t for t, _ in (check.get("full") or {}).get("worst") or check.get("worst") or []]
-            folder = logs_dir(self.settings) / "compare" / out_path.stem
-            try:
-                shots = compare.shots(self.tools.ffmpeg, it.src, out_path, times, folder, cancel=self.cancel)
-            except Cancelled:
-                rep.info("  已停止：跳过对比截图")
-                return
-            except OSError as e:
-                rep.warning(f"  对比截图失败：{e}")
-                return
-            check["shots"] = folder
-            rep.info(f"  对比截图 → {folder}：" + "；".join(x.describe() for x in shots))
+        t0 = monotonic()
+        try:
+            with tempfile.TemporaryDirectory(prefix="vidpack_full_") as work:
+                vm = quality.vmaf(self.tools.ffmpeg, out_path, it.src, Path(work), model=c["model"],
+                                  scale_height=c["scale"], tag="full", cancel=self.cancel)
+            if not vm.frames:
+                raise RuntimeError("VMAF 没有算出任何帧")
+        except Cancelled:
+            rep.info("  已停止：跳过整片校验（这个文件已经压完，保留）")
+            return None
+        except (RuntimeError, OSError, ValueError) as e:
+            rep.warning(f"  整片校验失败：{e}")
+            return None
+        spots = quality.low_frame_spots(vm.frames, fps, c["low_vmaf"], c["low_share"], c["low_window"])
+        full = dict(mean=vm.mean, low=vm.low(c["pct"]), frames=len(vm.frames),
+                    worst=[(n / fps, v) for n, v in vm.worst(3)], seconds=monotonic() - t0, spots=spots)
+        check["full"] = full
+        rep.info(f"  整片校验（逐帧，{full['frames']} 帧，{_fmt_time(full['seconds'])}）："
+                 f"VMAF 平均 {full['mean']:.2f} / 第{c['pct']:g}百分位 {full['low']:.2f}；最低 "
+                 + "、".join(f"{v:.2f}（{_fmt_mmss_ms(t)}）" for t, v in full["worst"]))
+        rule = f"1 秒内低于 {c['low_vmaf']:g} 的帧占 ≥ {c['low_share']:.0%}"
+        if not spots:
+            rep.info(f"  没有{rule}的地方，保留 {w} {res.quality}")
+            if full["worst"] and full["worst"][0][1] < c["eye_below"]:
+                msg = f"整片最低帧 {full['worst'][0][1]:.2f}（{_fmt_mmss_ms(full['worst'][0][0])}）低于 {c['eye_below']:g}"
+                check["eye"] = (check["eye"] + "；" + msg) if check.get("eye") else msg
+                rep.warning(f"  需肉眼检查：{msg}（只是提示）")
+                res.notes.append(f"需肉眼检查：{msg}")
+            return None
+
+        spot = max(spots, key=lambda g: g.share)
+        trigger = (f"{_fmt_mmss_ms(spot.start)}～{_fmt_mmss_ms(spot.end)}，最多的 1 秒（{_fmt_mmss_ms(spot.peak)} 起）"
+                   f"低分帧 {spot.low_frames}/{spot.frames}（{spot.share:.0%}）")
+        check["trigger"] = trigger
+        check["q_before"] = res.quality
+        rep.warning(f"  整片校验发现{rule}：{trigger}" + (f"，另有 {len(spots) - 1} 处" if len(spots) > 1 else ""))
+        sixth = quality.Segment("校验点", quality.spot_segment(spot, it.info.duration, c["low_window"], c["seg"]),
+                                c["seg"])
+        segs = list(check["segments"]) + [sixth]
+        by_q = {t.q: t for t in (check.get("search_trials") or [])}
+        q0 = res.quality
+        try:
+            with tempfile.TemporaryDirectory(prefix="vidpack_down_") as work:
+                def measure(q: int) -> quality.Trial:
+                    known = {x.kind: x for x in by_q[q].segments} if q in by_q else None
+                    t = self._trial(it, segs, q, check["gop"], check["color_args"], Path(work), known=known)
+                    six = t.segments[-1]
+                    good = ok(t)
+                    rep.info(f"    降档试 {w} {q}：{'通过' if good else '未通过'}（{t.seconds:.0f} 秒）  "
+                             + "  ".join(f"{x.kind} {x.mean:.2f}/{x.low:.2f}" for x in t.segments)
+                             + (f"；校验点仍有低分帧 {six.spots[0].share:.0%}" if six.spots else "；校验点无低分帧密集处"))
+                    return t
+
+                def ok(t: quality.Trial) -> bool:
+                    return t.margin(c["target_mean"], c["target_p5"]) >= 0 and not t.segments[-1].spots
+
+                rep.info(f"  第 6 段样片：校验点 {_fmt_mmss_ms(sixth.start)} 起 {sixth.length:g} 秒；"
+                         f"从 {w} {q0 - 1} 往下逐档试，最多降 {c['max_down']} 档")
+                down = quality.step_down(measure, ok, q0, c["lo"], c["max_down"])
+        except Cancelled:
+            rep.info(f"  已停止：不降档，保留 {w} {q0} 的文件")
+            return None
+        except (RuntimeError, OSError, ValueError) as e:
+            rep.warning(f"  降档试编码失败，保留 {w} {q0}：{e}")
+            return None
+        check["down_trials"] = down.trials
+        check["steps"] = down.steps
+        check["segments"] = segs
+        if not down.passed:
+            msg = (f"整片校验：{trigger}；降到 {w} {down.q}（{down.steps} 档）仍不达标" if down.steps
+                   else f"整片校验：{trigger}；已在范围下限 {w} {q0}，不能再降")
+            check["eye"] = (check["eye"] + "；" + msg) if check.get("eye") else msg
+            check["eye_times"] = [spot.peak + c["low_window"] / 2]
+            rep.warning(f"  需肉眼检查：{msg}")
+            res.notes.append(f"需肉眼检查：{msg}")
+        if down.steps == 0:
+            return None
+        rep.info(f"  → 降到 {w} {down.q}（降 {down.steps} 档），完整重压一次，之后不再校验")
+        return down.q
+
+    def _reencode(self, it: Item, idx: int, q0: int, q: int, cmd: List[str], tmp_path: Path, out_path: Path,
+                  comment: str, expect: float, res: FileResult, check: Dict[str, Any]):
+        """Encode the whole file again at q; replace the first output only when this one is complete."""
+        rep, w = self.rep, self.q_word
+        t0 = monotonic()
+        ok = False
+        try:
+            code, err = self._run_ffmpeg(cmd, expect, idx)
+            ok = code == 0 and tmp_path.exists() and not self.cancel.cancelled
+        except KeyboardInterrupt:
+            self.cancel.cancel()
+            err = ""
+        finally:
+            if not ok and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        if not ok:
+            why = "已停止" if self.cancel.cancelled else "失败：" + ((err or "").strip().splitlines()[-1:] or ["?"])[0]
+            msg = f"降档重压{why}，保留 {w} {q0} 的文件"
+            rep.warning(f"  {msg}")
+            res.notes.append(msg)
+            check["steps_applied"] = 0
+            return
+        meta_cfg = self.settings.get("metadata", {})
+        if self.et.available and meta_cfg.get("exiftool_copy", True):
+            e = metadata.copy_tags(self.et, it.src, tmp_path, comment, meta_cfg.get("map_to_xmp", True))
+            if e:
+                rep.warning(f"  ExifTool 补写元数据失败：{e}")
+                res.notes.append(f"ExifTool 失败：{e}")
+        os.replace(tmp_path, out_path)
+        metadata.set_file_times(out_path, it.stat)
+        self._verify(it, out_path, expect, res)
+        res.seconds += monotonic() - t0
+        res.quality, res.encoder = q, self._label(q)
+        res.q_note += f"，整片校验降 {q0 - q} 档（{q0}→{q}）"
+        check["steps_applied"] = q0 - q
+        rep.info(f"  降档重压完成（{_fmt_time(monotonic() - t0)}）：{w} {q0} → {q}")
+
+    def _eye_shots(self, it: Item, out_path: Path, check: Dict[str, Any]):
+        """Comparison screenshots of the spots that need a look, into logs/compare/<output name>/."""
+        if not check.get("eye"):
+            return
+        rep = self.rep
+        times = check.get("eye_times") or \
+            [t for t, _ in (check.get("full") or {}).get("worst") or check.get("worst") or []]
+        folder = logs_dir(self.settings) / "compare" / out_path.stem
+        try:
+            shots = compare.shots(self.tools.ffmpeg, it.src, out_path, times, folder, cancel=self.cancel)
+        except Cancelled:
+            rep.info("  已停止：跳过对比截图")
+            return
+        except OSError as e:
+            rep.warning(f"  对比截图失败：{e}")
+            return
+        check["shots"] = folder
+        rep.info(f"  对比截图 → {folder}：" + "；".join(x.describe() for x in shots))
 
     # ------------------------------------------------------------------ history
     def _record(self, it: Item, res: FileResult, search, check: Optional[Dict[str, Any]]):
@@ -989,17 +1138,20 @@ class BatchRunner:
             full_mean=round(full["mean"], 3) if full else None, full_p5=round(full["low"], 3) if full else None,
             full_worst=_worst_text(full.get("worst")) if full else None,
             full_seconds=round(full["seconds"], 1) if full else None,
+            check_q_before=ck.get("q_before"), check_trigger=ck.get("trigger"),
+            check_steps=ck.get("steps_applied", ck.get("steps")) if ck.get("trigger") else None,
             status=res.status, test_seconds=opt.test_seconds or 0, notes="；".join(res.notes),
             vidpack_version=__version__, ffmpeg_version=self.tools.ffmpeg_version, gpu=gpu, driver=driver,
             class_key=it.class_key)
         trials = [dict(q=t.q, vmaf_mean=round(t.mean, 3), vmaf_low=round(t.low, 3), sample_bytes=t.size,
                        seconds=round(t.seconds, 1),
-                       passed=t.margin(c["target_mean"], c["target_p5"]) >= 0,
+                       passed=t.margin(c["target_mean"], c["target_p5"]) >= 0
+                       and not any(g.kind == "校验点" and g.spots for g in t.segments),
                        segments=[dict(kind=g.kind, start=round(g.start, 3), vmaf_mean=round(g.mean, 3),
                                       vmaf_low=round(g.low, 3),
                                       vmaf_min=round(g.worst[0][1], 3) if g.worst else None)
                                  for g in t.segments])
-                  for t in (search.trials if search else [])]
+                  for t in (search.trials if search else []) + list(ck.get("down_trials") or [])]
         try:
             self.history.add(rec, trials)
         except (OSError, Exception) as e:   # sqlite3.Error, a CSV opened in Excel (locked) ...

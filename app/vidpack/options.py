@@ -142,15 +142,44 @@ OPTIONS: List[Dict[str, Any]] = [
      "cli": {"flag": "--auto-range", "metavar": "LO-HI"},
      "cli_help": "自动寻找：CQ/CRF 搜索范围，例如 24-36（默认 预设-5 ～ 预设+7）",
      "job": "auto_range"},
-    {"key": "full_check", "group": "auto", "label": "整片校验", "type": "choice", "default": False,
+    {"key": "full_check", "group": "auto", "label": "整片校验", "type": "choice", "default": True,
      "show_if": {"auto_cq": True},
-     "choices": [{"value": False, "label": "关", "help": "只看样片"},
-                 {"value": True, "label": "开", "help": "压完后逐帧测整片 VMAF"}],
-     "help": "压完后逐帧测整片 VMAF，写进记录。低于目标只标“需肉眼检查”并生成对比截图，不重压。"
+     "choices": [{"value": True, "label": "开", "help": "压完后逐帧测整片 VMAF，必要时降档重压"},
+                 {"value": False, "label": "关", "help": "只看样片"}],
+     "help": "压完后逐帧测整片 VMAF。有 1 秒内低分帧太多的地方，就把那里加作第 6 段样片，"
+             "往下最多降 2 档找到达标的 CQ，再完整重压一次（只重压一次，不循环）。"
              "有 NVIDIA 显卡时用显卡解码，5 分钟 2.7K 大约 1.5 分钟。",
-     "cli": {"flag": "--full-check", "switch": True},
-     "cli_help": "自动寻找：压完后逐帧校验整片 VMAF（只提示，不重压）",
+     "cli": {"flag": "--full-check", "off_flag": "--no-full-check", "switch": True},
+     "cli_help": "自动寻找：压完后逐帧校验整片 VMAF，必要时降档重压（默认开；--no-full-check 关）",
      "job": "full_check"},
+    {"key": "full_check_min_seconds", "group": "auto", "label": "整片校验长度", "type": "number", "default": 60.0,
+     "default_from": "auto_cq.full_check_min_seconds", "show_if": {"auto_cq": True, "full_check": True},
+     "suggest": [{"value": 0.0, "label": "0 — 都校验"}, {"value": 30.0, "label": "30 秒"},
+                 {"value": 60.0, "label": "1 分钟"}, {"value": 120.0, "label": "2 分钟"},
+                 {"value": 300.0, "label": "5 分钟"}],
+     "custom": {"min": 0, "max": 3600, "unit": "秒"},
+     "help": "更短的视频不做整片校验。切不出 5 段、用整片当样片的短片本来就整片测过，总是跳过。",
+     "cli": {"flag": "--full-check-min-seconds", "metavar": "S"},
+     "cli_help": "整片校验：短于这个长度的视频不校验（默认 60 秒）",
+     "job": "full_check_min_seconds"},
+    {"key": "low_frame_vmaf", "group": "auto", "label": "低分帧", "type": "number", "default": 87.0,
+     "default_from": "auto_cq.low_frame_vmaf", "show_if": {"auto_cq": True, "full_check": True},
+     "suggest": [{"value": 85.0, "label": "85 — 更宽松"}, {"value": 87.0, "label": "87"},
+                 {"value": 89.0, "label": "89 — 更严格"}],
+     "custom": {"min": 50, "max": 100, "unit": ""},
+     "help": "VMAF 低于这个分数的帧算低分帧。",
+     "cli": {"flag": "--low-frame-vmaf", "metavar": "N"},
+     "cli_help": "整片校验：VMAF 低于它的帧算低分帧（默认 87）",
+     "job": "low_frame_vmaf"},
+    {"key": "low_frame_share", "group": "auto", "label": "低分帧占比", "type": "number", "default": 0.3,
+     "default_from": "auto_cq.low_frame_share", "show_if": {"auto_cq": True, "full_check": True},
+     "suggest": [{"value": 0.2, "label": "20% — 更严格"}, {"value": 0.3, "label": "30%"},
+                 {"value": 0.5, "label": "50% — 更宽松"}],
+     "custom": {"min": 0.05, "max": 1, "unit": ""},
+     "help": "任意 1 秒内低分帧占到这个比例，就降档重压。个别一两帧低分不算。",
+     "cli": {"flag": "--low-frame-share", "metavar": "R"},
+     "cli_help": "整片校验：任意 1 秒内低分帧占比达到它就降档重压（默认 0.3）",
+     "job": "low_frame_share"},
 
     # ---------------------------------------------------------------- 高级
     {"key": "larger", "group": "advanced", "label": "压完比原文件大时", "type": "choice", "default": "copy",
@@ -464,6 +493,8 @@ def add_arguments(ap) -> None:
             kw["metavar"] = cli["metavar"]
         if cli.get("switch"):
             ap.add_argument(*flags, action="store_true", default=o["default"], **kw)
+            if cli.get("off_flag"):
+                ap.add_argument(cli["off_flag"], dest=o["key"], action="store_false", help=f"关掉 {cli['flag']}")
         elif t == "choice":
             ap.add_argument(*flags, choices=[str(c["value"]) for c in o["choices"]], default=_cli_default(o), **kw)
         elif t == "qoffset" or (t == "number" and o.get("int")):
@@ -525,8 +556,10 @@ def to_argv(state: Dict[str, Any], presets: Dict[str, Any]) -> List[str]:
             if v:
                 argv += [cli["flag"], v]
         elif cli.get("switch"):
-            if v:
+            if v and not o["default"]:
                 argv.append(cli["flag"])
+            elif not v and cli.get("off_flag"):
+                argv.append(cli["off_flag"])
         elif t == "qoffset":
             if v:
                 argv.append(f"{cli['flag']}={v:+d}")

@@ -171,6 +171,7 @@ class SegResult:
     mean: float
     low: float                 # the chosen percentile (5th) of this segment's frames
     worst: List[Tuple[float, float]] = field(default_factory=list)   # (source second, score), lowest first
+    spots: List["LowSpot"] = field(default_factory=list)   # 1 s windows with too many low frames (校验点 only)
 
     def margin(self, target_mean: float, target_low: float) -> float:
         return min(self.mean - target_mean, self.low - target_low)
@@ -281,6 +282,85 @@ def history_window(qs: Sequence[int], lo: int, hi: int, min_count: int = 5, max_
     a, b = int(math.floor(med - half)), int(math.ceil(med + half))
     a, b = max(lo, a), min(hi, b)
     return (a, b) if a <= b else None
+
+
+# ---------------------------------------------------------------------- whole-file check
+@dataclass
+class LowSpot:
+    """A stretch where 1-second windows hold too many low frames: the union of those windows."""
+    start: float               # source seconds
+    end: float
+    share: float               # the highest share of low frames in one window
+    peak: float                # start of that window
+    low_frames: int            # low frames in that window
+    frames: int                # frames in that window
+
+
+def low_frame_spots(frames: Sequence[float], fps: float, below: float, share: float, window: float = 1.0,
+                    offset: float = 0.0) -> List[LowSpot]:
+    """Every window of `window` seconds (starting at each frame) in which the share of frames scoring
+    below `below` is >= `share`, merged into stretches. Frame i is at offset + i / fps, so the window
+    length is in seconds whatever the frame rate. A window must fit inside the frames; one or two
+    bad frames in a second do not count (1 of 60 is 1.7 %)."""
+    n = len(frames)
+    if n == 0 or fps <= 0:
+        return []
+    low = [0] * (n + 1)
+    for i, v in enumerate(frames):
+        low[i + 1] = low[i] + (1 if v < below else 0)
+    span = window * fps                       # frames per window (may be fractional)
+    out: List[LowSpot] = []
+    j = 0
+    for i in range(n):
+        if i + span > n + 1e-6:               # the window runs past the last frame
+            break
+        while j < n and j < i + span - 1e-6:
+            j += 1
+        cnt, tot = low[j] - low[i], j - i
+        sh = cnt / tot
+        if sh >= share - 1e-9:
+            t = offset + i / fps
+            if out and t <= out[-1].end + 1e-9:
+                g = out[-1]
+                g.end = t + window
+                if sh > g.share:
+                    g.share, g.peak, g.low_frames, g.frames = sh, t, cnt, tot
+            else:
+                out.append(LowSpot(t, t + window, sh, t, cnt, tot))
+    return out
+
+
+@dataclass
+class StepDown:
+    q: int                     # quality value to use
+    passed: bool               # False: still not good enough at the lowest step allowed
+    trials: List[Trial] = field(default_factory=list)
+    steps: int = 0             # how far below the starting q
+
+
+def step_down(measure: Callable[[int], Trial], ok: Callable[[Trial], bool], q: int, lo: int,
+              max_steps: int = 2) -> StepDown:
+    """From q - 1 down, one step at a time (never below lo, at most max_steps): the first q whose trial
+    is ok. None ok: the lowest q tried, passed=False. q already at lo: nothing to try (q, False)."""
+    trials: List[Trial] = []
+    last = q
+    for k in range(1, max_steps + 1):
+        cand = q - k
+        if cand < lo:
+            break
+        t = measure(cand)
+        t.q = cand
+        trials.append(t)
+        last = cand
+        if ok(t):
+            return StepDown(cand, True, trials, k)
+    return StepDown(last, False, trials, q - last)
+
+
+def spot_segment(spot: LowSpot, duration: float, window: float, length: float = 4.0) -> float:
+    """Start of a `length`-second segment centred on the spot's worst window, kept inside the video."""
+    centre = spot.peak + window / 2
+    return round(max(0.0, min(max(0.0, duration - length), centre - length / 2)), 3)
 
 
 # ---------------------------------------------------------------------- sample segments

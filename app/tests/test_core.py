@@ -271,7 +271,8 @@ class TestOptions(unittest.TestCase):
         on = dict(st, auto_cq=True)
         self.assertTrue(options.value_text(q, on, options.context(on, presets)).endswith("（自动寻找时不用）"))
         self.assertEqual([o["key"] for o in options.menu_options("auto", st)], ["auto_cq"])
-        self.assertEqual(len(options.menu_options("auto", on)), 6)
+        self.assertEqual(len(options.menu_options("auto", on)), 9)           # full check on: its 3 values too
+        self.assertEqual(len(options.menu_options("auto", dict(on, full_check=False))), 6)
         rng = options.BY_KEY["auto_range_rel"]
         cpu = dict(on, mode="cpu")
         self.assertEqual(options.value_text(rng, cpu, options.context(cpu, presets)), "CRF 21～33")
@@ -426,6 +427,79 @@ class TestAutoCQ(unittest.TestCase):
         self.assertEqual(darkest_smooth(windows, looks, 60.0, 4, 2.0), 20.0)            # darkness wins
         self.assertEqual(darkest_smooth(windows, looks, 60.0, 4, 2.0, taken=[21.0]), 40.0)   # no overlap
 
+    FPS = 60000 / 1001
+
+    def test_low_frame_share_counts_bad_frames_not_the_average(self):
+        from vidpack.core.quality import low_frame_spots
+        burst = [95.0] * 120 + [86, 86, 86, 93] * 9 + [95.0] * 120      # 0.6 s: three 86 then one 93
+        spots = low_frame_spots(burst, self.FPS, 87, 0.3)
+        self.assertEqual(len(spots), 1)
+        self.assertAlmostEqual(spots[0].share, 27 / 60, places=3)       # 27 low frames in one second
+        self.assertTrue(2.0 - 0.6 < spots[0].peak + 1 and spots[0].peak < 2.6)
+        one = [95.0] * 200
+        one[100] = 80.0                                                   # a single bad frame in a second
+        self.assertEqual(low_frame_spots(one, self.FPS, 87, 0.3), [])
+        self.assertEqual(low_frame_spots([95.0] * 300, self.FPS, 87, 0.3), [])   # nothing low: no step down
+        # the window is 1 second whatever the frame rate: 25 fps, 8 low frames of 25 (32 %)
+        p25 = [95.0] * 50 + [80.0] * 8 + [95.0] * 50
+        self.assertEqual(len(low_frame_spots(p25, 25.0, 87, 0.3)), 1)
+        self.assertEqual(low_frame_spots(p25, 25.0, 87, 0.33), [])
+        # offset: segment times are source times
+        self.assertAlmostEqual(low_frame_spots(burst, self.FPS, 87, 0.3, offset=100.0)[0].start,
+                               100.0 + spots[0].start, places=6)
+
+    def test_sixth_segment_stays_inside_the_video(self):
+        from vidpack.core.quality import LowSpot, spot_segment
+        self.assertEqual(spot_segment(LowSpot(164.9, 166.8, 0.45, 165.13, 27, 60), 297.0, 1.0), 163.63)
+        self.assertEqual(spot_segment(LowSpot(0, 1.5, 0.5, 0.2, 30, 60), 297.0, 1.0), 0.0)
+        self.assertEqual(spot_segment(LowSpot(295, 297, 0.5, 296.0, 30, 60), 297.0, 1.0), 293.0)
+
+    def step_measure(self, passing_q):
+        """6 segments; the 校验点 still has a low-frame spot above passing_q."""
+        from vidpack.core.quality import LowSpot, SegResult, Trial
+        calls = []
+
+        def measure(q):
+            calls.append(q)
+            segs = [SegResult(k, 0.0, 95.0, 92.0) for k in self.FIVE]
+            six = SegResult("校验点", 163.6, 94.0, 91.0)
+            if passing_q is None or q > passing_q:
+                six.spots = [LowSpot(165, 166, 0.4, 165, 24, 60)]
+            return Trial(q, 95.0, 91.0, segments=segs + [six])
+        ok = lambda t: t.margin(93, 90) >= 0 and not t.segments[-1].spots
+        return measure, ok, calls
+
+    def test_step_down_once(self):
+        from vidpack.core.quality import step_down
+        measure, ok, calls = self.step_measure(33)
+        r = step_down(measure, ok, 34, 24, 2)
+        self.assertEqual((r.q, r.passed, r.steps, calls), (33, True, 1, [33]))
+
+    def test_step_down_two_steps_still_failing(self):
+        from vidpack.core.quality import step_down
+        measure, ok, calls = self.step_measure(None)
+        r = step_down(measure, ok, 34, 24, 2)
+        self.assertEqual((r.q, r.passed, r.steps, calls), (32, False, 2, [33, 32]))   # never a third step
+        measure, ok, calls = self.step_measure(None)
+        r = step_down(measure, ok, 25, 24, 2)                                         # range minimum stops it
+        self.assertEqual((r.q, r.passed, r.steps, calls), (24, False, 1, [24]))
+        r = step_down(measure, ok, 24, 24, 2)
+        self.assertEqual((r.q, r.passed, r.steps), (24, False, 0))
+
+    def test_full_check_skips_short_and_whole_file_samples(self):
+        from types import SimpleNamespace
+        from vidpack.core.pipeline import BatchRunner
+        from vidpack.core.quality import Segment
+        five = [Segment(k, 10.0 * i, 4) for i, k in enumerate(self.FIVE)]
+        runner = SimpleNamespace(auto_cfg={"full_check": True, "full_min": 60.0})
+        applies = lambda dur, segs, **cfg: BatchRunner.full_check_applies(
+            SimpleNamespace(auto_cfg=dict(runner.auto_cfg, **cfg)), SimpleNamespace(info=SimpleNamespace(duration=dur)),
+            {"segments": segs})
+        self.assertTrue(applies(297.0, five))
+        self.assertFalse(applies(45.0, five))                                  # under 60 s
+        self.assertFalse(applies(20.0, [Segment("整片", 0.0, 20.0)], full_min=0.0))   # whole file already measured
+        self.assertFalse(applies(297.0, five, full_check=False))
+
     def test_hdr_skips_and_short_follows_the_option(self):
         from vidpack.core.pipeline import quality_plan
         self.assertEqual(quality_plan(False, True, "HLG", "HLG", 300, 0), "hdr")
@@ -519,7 +593,18 @@ class TestAutoCQ(unittest.TestCase):
         self.assertEqual(menu.load_state({"menu": {"target_low": 89.0}})["target_p5"], 89.0)
         default = menu.load_state({})
         self.assertEqual((default["target_mean"], default["target_p5"], default["auto_min_seconds"],
-                          default["full_check"]), (93.0, 90.0, 0.0, False))
+                          default["full_check"]), (93.0, 90.0, 0.0, True))
+        self.assertEqual((default["full_check_min_seconds"], default["low_frame_vmaf"], default["low_frame_share"]),
+                         (60.0, 87.0, 0.3))
+        off = cli.options_from_args(cli.build_parser().parse_args(["--no-full-check"]))
+        self.assertFalse(off.full_check)
+        self.assertTrue(cli.options_from_args(cli.build_parser().parse_args([])).full_check)
+        st2 = dict(default, auto_cq=True, full_check=False)
+        self.assertIn("--no-full-check", menu.build_argv(st2, presets))
+        st3 = dict(default, auto_cq=True, low_frame_vmaf=89.0, low_frame_share=0.5, full_check_min_seconds=120.0)
+        o = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st3, presets)))
+        self.assertEqual((o.full_check, o.low_frame_vmaf, o.low_frame_share, o.full_check_min_seconds),
+                         (True, 89.0, 0.5, 120.0))
         st.update(mode="cpu", codec="av1")
         o = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st, presets)))
         self.assertEqual(o.auto_range, (33, 45))        # relative range follows the preset (SVT-AV1 CRF 38)
