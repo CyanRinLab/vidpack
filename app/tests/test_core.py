@@ -466,8 +466,22 @@ class TestAutoCQ(unittest.TestCase):
             if passing_q is None or q > passing_q:
                 six.spots = [LowSpot(165, 166, 0.4, 165, 24, 60)]
             return Trial(q, 95.0, 91.0, segments=segs + [six])
-        ok = lambda t: t.margin(93, 90) >= 0 and not t.segments[-1].spots
+        ok = lambda t: t.passes(93, 90)
         return measure, ok, calls
+
+    def test_check_spot_ignores_its_percentile(self):
+        from vidpack.core.quality import LowSpot, SegResult, Trial
+        five = [SegResult(k, 0.0, 95.0, 92.0) for k in self.FIVE]
+        # cut around the worst second on purpose: p5 87.4 below 90, but no 1 s window with too many low frames
+        spot = SegResult("校验点", 163.6, 95.7, 87.4)
+        self.assertTrue(Trial(33, 95.0, 91.0, segments=five + [spot]).passes(93, 90))
+        spot.spots = [LowSpot(165, 166, 0.35, 165, 21, 60)]                    # a trigger window: fails
+        self.assertFalse(Trial(33, 95.0, 91.0, segments=five + [spot]).passes(93, 90))
+        low_mean = SegResult("校验点", 163.6, 92.5, 91.0)                       # mean still counts
+        self.assertFalse(Trial(33, 95.0, 91.0, segments=five + [low_mean]).passes(93, 90))
+        # the five regular segments keep the full standard
+        bad5 = [SegResult(k, 0.0, 95.0, 89.9 if k == "最暗" else 92.0) for k in self.FIVE]
+        self.assertFalse(Trial(33, 95.0, 91.0, segments=bad5 + [SegResult("校验点", 163.6, 95.7, 87.4)]).passes(93, 90))
 
     def test_step_down_once(self):
         from vidpack.core.quality import step_down

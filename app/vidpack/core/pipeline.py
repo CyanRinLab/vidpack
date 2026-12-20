@@ -1020,9 +1020,10 @@ class BatchRunner:
                     return t
 
                 def ok(t: quality.Trial) -> bool:
-                    return t.margin(c["target_mean"], c["target_p5"]) >= 0 and not t.segments[-1].spots
+                    return t.passes(c["target_mean"], c["target_p5"])
 
-                rep.info(f"  第 6 段样片：校验点 {_fmt_mmss_ms(sixth.start)} 起 {sixth.length:g} 秒；"
+                rep.info(f"  第 6 段样片：校验点 {_fmt_mmss_ms(sixth.start)} 起 {sixth.length:g} 秒"
+                         f"（只看平均 ≥ {c['target_mean']:g} 和 1 秒低分帧占比，不看第{c['pct']:g}百分位）；"
                          f"从 {w} {q0 - 1} 往下逐档试，最多降 {c['max_down']} 档")
                 down = quality.step_down(measure, ok, q0, c["lo"], c["max_down"])
         except Cancelled:
@@ -1145,8 +1146,7 @@ class BatchRunner:
             class_key=it.class_key)
         trials = [dict(q=t.q, vmaf_mean=round(t.mean, 3), vmaf_low=round(t.low, 3), sample_bytes=t.size,
                        seconds=round(t.seconds, 1),
-                       passed=t.margin(c["target_mean"], c["target_p5"]) >= 0
-                       and not any(g.kind == "校验点" and g.spots for g in t.segments),
+                       passed=t.passes(c["target_mean"], c["target_p5"]),
                        segments=[dict(kind=g.kind, start=round(g.start, 3), vmaf_mean=round(g.mean, 3),
                                       vmaf_low=round(g.low, 3),
                                       vmaf_min=round(g.worst[0][1], 3) if g.worst else None)

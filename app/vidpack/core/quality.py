@@ -174,7 +174,14 @@ class SegResult:
     spots: List["LowSpot"] = field(default_factory=list)   # 1 s windows with too many low frames (校验点 only)
 
     def margin(self, target_mean: float, target_low: float) -> float:
+        """The 校验点 (whole-file check spot) is cut on purpose around the worst second, so its percentile
+        is not judged: only its mean here, and its low-frame spots (see passes)."""
+        if self.kind == "校验点":
+            return self.mean - target_mean
         return min(self.mean - target_mean, self.low - target_low)
+
+    def passes(self, target_mean: float, target_low: float) -> bool:
+        return self.margin(target_mean, target_low) >= 0 and not self.spots
 
     def short(self, pct: float = 5) -> str:
         return f"{self.kind} {self.mean:.2f}/{self.low:.2f}"
@@ -194,6 +201,12 @@ class Trial:
         if self.segments:
             return min(s.margin(target_mean, target_low) for s in self.segments)
         return min(self.mean - target_mean, self.low - target_low)
+
+    def passes(self, target_mean: float, target_low: float) -> bool:
+        """Every segment meets its standard (a 校验点 also has no 1 s window with too many low frames)."""
+        if self.segments:
+            return all(s.passes(target_mean, target_low) for s in self.segments)
+        return self.margin(target_mean, target_low) >= 0
 
     def limiting(self, target_mean: float, target_low: float) -> Optional[SegResult]:
         """The segment furthest below (or closest to) the target."""
