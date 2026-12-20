@@ -223,6 +223,18 @@ class History:
             groups.setdefault((r["class_key"], r["preset"], -1), []).append(r)
         return [self._stats(k, rs) for k, rs in sorted(groups.items())]
 
+    def chosen_qs(self, target_mean: float, target_p5: float) -> Dict[Tuple[str, str], List[int]]:
+        """Auto-searched q values that reached the target, per (class, preset), from finished runs
+        with the same targets (AQ on and off pooled, like class_merged)."""
+        out: Dict[Tuple[str, str], List[int]] = {}
+        for r in self._finished():
+            if r.get("q_source") != "auto" or r.get("final_q") is None:
+                continue
+            if r.get("target_mean") != target_mean or r.get("target_p5") != target_p5:
+                continue
+            out.setdefault((r["class_key"], r["preset"]), []).append(int(r["final_q"]))
+        return out
+
     def start_point(self, ck: str, preset: str, aq: bool = False) -> Optional["ClassStats"]:
         """Merged stats of this class once it has MIN_CLASS_SAMPLES searched results, else None."""
         for s in self.class_merged():

@@ -394,6 +394,38 @@ class TestAutoCQ(unittest.TestCase):
                          30.0 if s == 45 else 8.0, 20.0 if s == 45 else 3.0) for s in range(61)}
         self.assertEqual(darkest_smooth(windows, looks, 60.0, 4, 2.0), 27.0)   # first window that covers 30 s
 
+    def test_history_window_searches_median_first_then_widens(self):
+        from vidpack.core.quality import bisect_search, history_window
+        self.assertEqual(history_window([30, 31, 31, 32, 29], 24, 36), (29, 33))
+        self.assertIsNone(history_window([30, 31, 31, 32], 24, 36))           # fewer than 5 records
+        self.assertIsNone(history_window([27, 31, 31, 32, 29], 24, 36))       # spread over 4 steps
+        self.assertEqual(history_window([35, 36, 36, 36, 34], 24, 36), (34, 36))   # clipped to the range
+        measure, calls = self.fake(self.FIVE)                                  # answer: 30
+        r = bisect_search(measure, 24, 36, 93, 90, window=(29, 33))
+        self.assertEqual((r.q, r.limit_q), (30, 31))
+        self.assertEqual(calls, [31, 29, 30])                                  # at most 3 inside a 5-step window
+        measure, calls = self.fake({k: (99.0, 96.0, 0.6) for k in self.FIVE})  # answer 34: top of the window passes
+        r = bisect_search(measure, 24, 36, 93, 90, window=(28, 32))
+        self.assertEqual(r.q, 34)
+        self.assertEqual(calls, [30, 31, 32, 34, 35])                          # window, then above it; 34 and 35 measured
+        measure, calls = self.fake(dict(self.FIVE, 最复杂=(95.0, 92.0, 0.8)))  # answer 26: the whole window fails
+        r = bisect_search(measure, 24, 36, 93, 90, window=(29, 33))
+        self.assertEqual((r.q, r.reached, r.limit_q), (26, True, 27))
+        measure, calls = self.fake(dict(self.FIVE, 最复杂=(92.0, 88.0, 0.8)))  # nothing passes: still 24
+        r = bisect_search(measure, 24, 36, 93, 90, window=(29, 33))
+        self.assertEqual((r.q, r.reached), (24, False))
+        self.assertIn(24, calls)
+
+    def test_darkest_prefers_clearly_darker_and_avoids_the_busiest(self):
+        from vidpack.core.quality import Look, darkest_smooth
+        windows = [(float(s), 100) for s in range(0, 57)]
+        # 20 s: luma 60, busy; 40 s: luma 95, perfectly still; elsewhere 120
+        looks = {s: Look(60.0 if 20 <= s < 24 else 95.0 if 40 <= s < 44 else 120.0,
+                         20.0 if 20 <= s < 24 else 5.0 if 40 <= s < 44 else 10.0,
+                         30.0 if 20 <= s < 24 else 0.5 if 40 <= s < 44 else 5.0) for s in range(61)}
+        self.assertEqual(darkest_smooth(windows, looks, 60.0, 4, 2.0), 20.0)            # darkness wins
+        self.assertEqual(darkest_smooth(windows, looks, 60.0, 4, 2.0, taken=[21.0]), 40.0)   # no overlap
+
     def test_hdr_skips_and_short_follows_the_option(self):
         from vidpack.core.pipeline import quality_plan
         self.assertEqual(quality_plan(False, True, "HLG", "HLG", 300, 0), "hdr")

@@ -102,7 +102,7 @@
   },
 
   "auto_cq": {
-    "_comment": "Automatic CQ search (off unless turned on in the menu or with --auto-cq). 5 sample segments (3 evenly spread, the busiest, the darkest and smoothest); a CQ passes only if EVERY segment has VMAF mean >= target_mean and low_percentile-th percentile frame >= target_p5. Bisection over the range, every step encoded and measured. Videos shorter than min_duration_seconds (0 = none), and HDR (HLG / PQ / Dolby Vision), use the preset CQ; videos too short for 5 separate segments use the whole video as one. Search range = preset quality - range_below ... + range_above (hevc-gpu: 24-36). Quality offset and the 4:2:2 bonus are not used when searching. Frames below eye_check_below are flagged for a look (only a note). full_check_subsample: the optional whole-file check measures every n-th frame.",
+    "_comment": "Automatic CQ search (off unless turned on in the menu or with --auto-cq). 5 sample segments (3 evenly spread, the busiest, the darkest and smoothest); a CQ passes only if EVERY segment has VMAF mean >= target_mean and low_percentile-th percentile frame >= target_p5. Bisection over the range, every step encoded and measured. Videos shorter than min_duration_seconds (0 = none), and HDR (HLG / PQ / Dolby Vision), use the preset CQ; videos too short for 5 separate segments use the whole video as one. Search range = preset quality - range_below ... + range_above (hevc-gpu: 24-36). Quality offset and the 4:2:2 bonus are not used when searching. Frames below eye_check_below are flagged for a look (only a note). full check: the optional whole-file check (every frame, decoded on the graphics card when FFmpeg can).",
     "target_mean": 93.0,
     "target_p5": 90.0,
     "low_percentile": 5,
@@ -112,7 +112,6 @@
     "segment_seconds": 4,
     "vmaf_scale_height": 1080,
     "vmaf_model": "vmaf_v0.6.1",
-    "eye_check_below": 85.0,
-    "full_check_subsample": 5
+    "eye_check_below": 85.0
   }
 }

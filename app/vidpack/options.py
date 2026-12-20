@@ -145,11 +145,11 @@ OPTIONS: List[Dict[str, Any]] = [
     {"key": "full_check", "group": "auto", "label": "整片校验", "type": "choice", "default": False,
      "show_if": {"auto_cq": True},
      "choices": [{"value": False, "label": "关", "help": "只看样片"},
-                 {"value": True, "label": "开", "help": "压完后每 5 帧测 1 帧整片 VMAF"}],
-     "help": "压完后对整片每 5 帧测 1 帧 VMAF，写进记录。低于目标只标“需肉眼检查”并生成对比截图，不重压。"
-             "会多花时间（大约整片解码一遍）。",
+                 {"value": True, "label": "开", "help": "压完后逐帧测整片 VMAF"}],
+     "help": "压完后逐帧测整片 VMAF，写进记录。低于目标只标“需肉眼检查”并生成对比截图，不重压。"
+             "有 NVIDIA 显卡时用显卡解码，5 分钟 2.7K 大约 1.5 分钟。",
      "cli": {"flag": "--full-check", "switch": True},
-     "cli_help": "自动寻找：压完后整片抽帧校验 VMAF（每 5 帧测 1 帧；只提示，不重压）",
+     "cli_help": "自动寻找：压完后逐帧校验整片 VMAF（只提示，不重压）",
      "job": "full_check"},
 
     # ---------------------------------------------------------------- 高级

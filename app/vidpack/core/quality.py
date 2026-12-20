@@ -43,10 +43,32 @@ _cuda_cache: Dict[str, bool] = {}
 
 
 def has_vmaf_cuda(ffmpeg: str) -> bool:
+    """libvmaf_cuda: VMAF computed on the graphics card (few FFmpeg builds have it)."""
+    return _gpu(ffmpeg)[0]
+
+
+def has_nvdec(ffmpeg: str) -> bool:
+    """CUDA decoding (NVDEC): decode on the graphics card, scale and VMAF on the CPU."""
+    return _gpu(ffmpeg)[1]
+
+
+def _gpu(ffmpeg: str) -> Tuple[bool, bool]:
     if ffmpeg not in _cuda_cache:
-        out = run([ffmpeg, "-hide_banner", "-filters"]).stdout or ""
-        _cuda_cache[ffmpeg] = bool(re.search(r"^\s*\S+\s+libvmaf_cuda\s", out, re.M))
+        filters = run([ffmpeg, "-hide_banner", "-filters"]).stdout or ""
+        accels = run([ffmpeg, "-hide_banner", "-hwaccels"]).stdout or ""
+        has = lambda name: bool(re.search(rf"^\s*\S+\s+{name}\s", filters, re.M))
+        cuda = bool(re.search(r"^\s*cuda\s*$", accels, re.M))
+        _cuda_cache[ffmpeg] = (cuda and has("libvmaf_cuda") and has("scale_cuda"), cuda)
     return _cuda_cache[ffmpeg]
+
+
+def vmaf_mode(ffmpeg: str) -> str:
+    """How VMAF will be computed, as text for the log."""
+    if has_vmaf_cuda(ffmpeg):
+        return "显卡解码 + 显卡 VMAF（libvmaf_cuda）"
+    if has_nvdec(ffmpeg):
+        return "显卡解码（NVDEC），CPU 缩放和算 VMAF（这个 FFmpeg 没有 libvmaf_cuda）"
+    return "CPU 解码和 VMAF（这个 FFmpeg 没有 CUDA 解码）"
 
 
 @dataclass
@@ -76,28 +98,34 @@ def vmaf(ffmpeg: str, dist: Path, ref: Path, workdir: Path, *, ref_args: Sequenc
     ref_args / dist_args go before each -i (e.g. ["-ss", "12", "-t", "4"] to compare a segment
     of a long source). scale_height: scale both sides down to this height first when they are
     taller (4K -> 1080p: the model is trained at 1080p, and it is ~4x faster).
-    subsample: score only every n-th frame (libvmaf n_subsample); both videos are still decoded whole.
+    use_cuda: decode on the graphics card when the build can (NVDEC), and compute VMAF there too when it
+    has libvmaf_cuda. Decoding is most of the time: 60 s of 2.7K HEVC takes 59 s with CPU decoding and
+    19 s with NVDEC. With NVDEC the frames come back to the CPU and are scaled by the same bicubic
+    swscale as without it, so the scores are identical (scale_cuda ignores full/limited range and
+    scored full-range footage ~0.5 lower). Falls back to the CPU when a GPU path fails (e.g. a format
+    NVDEC cannot decode).
+    subsample: score only every n-th frame (libvmaf n_subsample).
     """
     threads = threads or os.cpu_count() or 4
     log = f"vmaf_{tag or dist.stem}.json"
-    scale = f",scale=-2:'min({scale_height},ih)':flags=bicubic" if scale_height else ""
     sub = f":n_subsample={int(subsample)}" if subsample and subsample > 1 else ""
-    inputs = ["-noautorotate", *dist_args, "-i", str(dist), "-noautorotate", *ref_args, "-i", str(ref)]
-    graphs = []
-    if use_cuda and has_vmaf_cuda(ffmpeg):        # GPU VMAF when the build has it; CPU otherwise
-        prep = f"setpts=N/(FRAME_RATE*TB){scale},format=yuv420p,hwupload_cuda"
-        graphs.append(f"[0:v]{prep}[d];[1:v]{prep}[r];"
-                      f"[d][r]libvmaf_cuda=log_fmt=json:log_path={log}:shortest=1{sub}")
+    hs = f"'min({scale_height},ih)'" if scale_height else "ih"
+    cpu_lib = f"libvmaf=model=version={model}:log_fmt=json:log_path={log}:n_threads={threads}:shortest=1{sub}"
+    attempts = []          # (input args per side, filter graph)
+    if use_cuda and has_vmaf_cuda(ffmpeg):
+        prep = f"setpts=N/(FRAME_RATE*TB),scale_cuda=-2:{hs}:format=yuv420p"
+        attempts.append((["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
+                         f"[0:v]{prep}[d];[1:v]{prep}[r];[d][r]libvmaf_cuda=log_fmt=json:log_path={log}:shortest=1{sub}"))
+    scale = f",scale=-2:'min({scale_height},ih)':flags=bicubic" if scale_height else ""
     prep = f"setpts=N/(FRAME_RATE*TB){scale},format=yuv420p10le"
-    graphs.append(f"[0:v]{prep}[d];[1:v]{prep}[r];"
-                  f"[d][r]libvmaf=model=version={model}:log_fmt=json:log_path={log}:n_threads={threads}"
-                  f":shortest=1{sub}")
+    cpu_graph = f"[0:v]{prep}[d];[1:v]{prep}[r];[d][r]{cpu_lib}"
+    if use_cuda and has_nvdec(ffmpeg):
+        attempts.append((["-hwaccel", "cuda"], cpu_graph))
+    attempts.append(([], cpu_graph))
     r = None
-    for graph in graphs:
-        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error"]
-        if "hwupload_cuda" in graph:
-            cmd += ["-init_hw_device", "cuda"]
-        cmd += [*inputs, "-lavfi", graph, "-f", "null", "-"]
+    for dec, graph in attempts:
+        inputs = [*dec, "-noautorotate", *dist_args, "-i", str(dist), *dec, "-noautorotate", *ref_args, "-i", str(ref)]
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", *inputs, "-lavfi", graph, "-f", "null", "-"]
         r = run(cmd, cancel=cancel, cwd=str(workdir))  # relative log path: avoids escaping "C:" in the filter string
         if r.returncode == 0:
             break
@@ -196,34 +224,63 @@ class SearchResult:
 
 
 def bisect_search(measure: Callable[[int], Trial], lo: int, hi: int,
-                  target_mean: float, target_low: float) -> SearchResult:
+                  target_mean: float, target_low: float, window: Optional[Tuple[int, int]] = None) -> SearchResult:
     """Largest q in [lo, hi] whose trial meets the target in every segment.
 
-    Bisection between the highest q known to pass and the lowest q known to fail, starting from the
-    middle of the range, until both neighbours are measured: q passed and q+1 failed (or q is the top
-    of the range, or the bottom of the range failed). Every step is a real encode + VMAF; nothing is
-    interpolated. Assumes quality falls as q rises. 24-36 takes at most 4 trials.
+    Bisection between the highest q known to pass and the lowest q known to fail, until both
+    neighbours are measured: q passed and q+1 failed (or q is the top of the range, or the bottom of
+    the range failed). Every step is a real encode + VMAF; nothing is interpolated. Assumes quality
+    falls as q rises. 24-36 takes at most 4 trials.
+
+    window: search this narrower span first (e.g. the history median +-2). When the answer lands on
+    its edge (its top passes, or its bottom fails), the search carries on over the rest of the range,
+    keeping what it already measured.
     """
     lo, hi = min(lo, hi), max(lo, hi)
     trials: Dict[int, Trial] = {}
     order: List[Trial] = []
-    good, bad = lo - 1, hi + 1                 # virtual bounds, never measured
-    while bad - good > 1:
-        q = (good + bad) // 2
-        t = measure(q)
-        t.q = q
-        trials[q] = t
-        order.append(t)
-        if t.margin(target_mean, target_low) >= 0:
-            good = q
+    if window:
+        wa, wb = max(lo, min(window)), min(hi, max(window))
+        good, bad = wa - 1, wb + 1             # window bounds, not measured
+    else:
+        good, bad = lo - 1, hi + 1             # range bounds, never measured
+    while True:
+        while bad - good > 1:
+            q = (good + bad) // 2
+            t = measure(q)
+            t.q = q
+            trials[q] = t
+            order.append(t)
+            if t.margin(target_mean, target_low) >= 0:
+                good = q
+            else:
+                bad = q
+        if good >= lo and good not in trials:  # everything in the window failed: look below it
+            good = lo - 1
+        elif bad <= hi and bad not in trials:  # the top of the window passed: look above it
+            bad = hi + 1
         else:
-            bad = q
+            break
     tt = dict(target_mean=target_mean, target_low=target_low)
     if good >= lo:
         if good < hi:
             return SearchResult(good, True, order, trials[good + 1].limiting(target_mean, target_low), good + 1, **tt)
         return SearchResult(good, True, order, None, None, **tt)
     return SearchResult(lo, False, order, trials[lo].limiting(target_mean, target_low), lo, **tt)
+
+
+def history_window(qs: Sequence[int], lo: int, hi: int, min_count: int = 5, max_spread: int = 4,
+                   half: int = 2) -> Optional[Tuple[int, int]]:
+    """Median +-half of earlier chosen q values for this kind of footage, when there are at least
+    min_count of them and they span at most max_spread steps; else None (search the whole range)."""
+    qs = sorted(int(q) for q in qs)
+    if len(qs) < min_count or qs[-1] - qs[0] > max_spread:
+        return None
+    n = len(qs)
+    med = qs[n // 2] if n % 2 else (qs[n // 2 - 1] + qs[n // 2]) / 2
+    a, b = int(math.floor(med - half)), int(math.ceil(med + half))
+    a, b = max(lo, a), min(hi, b)
+    return (a, b) if a <= b else None
 
 
 # ---------------------------------------------------------------------- sample segments
@@ -317,12 +374,19 @@ def _ranks(starts: List[float], vals: List[float]) -> Dict[float, float]:
     return {s: pos[v] for s, v in zip(starts, vals)}
 
 
+LUMA_WEIGHT = 3.0        # darkness counts 3x as much as smoothness (detail + motion) when picking 最暗
+
+
 def darkest_smooth(windows: List[Tuple[float, int]], looks: Dict[int, Look], duration: float, window: float,
-                   edge: float) -> Optional[float]:
-    """Start of the darkest window with the least detail and motion: lowest rank(luma) + (rank(detail) +
-    rank(motion)) / 2, skipping the first and last `edge` seconds and any window with a black second in it
-    (fades, lens cap). Without looks: the window with the fewest bytes."""
-    cand = [(s, b) for s, b in windows if s >= edge and s + window <= duration - edge]
+                   edge: float, taken: Sequence[float] = ()) -> Optional[float]:
+    """Start of the darkest window with little detail and motion:
+    lowest LUMA_WEIGHT * luma (0 = darkest window, 1 = brightest) + (rank(detail) + rank(motion)) / 2.
+    Luma is scaled by how much darker it really is, so a clearly darker window wins over a slightly
+    smoother one. Skips the first and last `edge` seconds, any window with a black second in it (fades,
+    lens cap) and windows overlapping `taken` (already placed segments), so the pick is never shifted
+    away from what was measured. Without looks: the window with the fewest bytes."""
+    cand = [(s, b) for s, b in windows if s >= edge and s + window <= duration - edge
+            and all(abs(s - t) >= window for t in taken)]
     lk = {s: _window_look(looks, s, window) for s, _ in cand}
     cand = [(s, b) for s, b in cand if not lk[s] or min(x.luma for x in lk[s]) > BLACK_LUMA]
     if not cand:
@@ -330,9 +394,22 @@ def darkest_smooth(windows: List[Tuple[float, int]], looks: Dict[int, Look], dur
     starts = [s for s, _ in cand]
     if not all(lk[s] for s in starts):
         return min(cand, key=lambda c: (c[1], c[0]))[0]
+    sc = darkness_scores(starts, lk)
+    return min(starts, key=lambda s: (sc[s]["score"], s))
+
+
+def darkness_scores(starts: List[float], lk: Dict[float, List[Look]]) -> Dict[float, Dict[str, float]]:
+    """Per window: average luma / detail / motion, their 0..1 values used for the score, and the score."""
     avg = {f: [sum(getattr(x, f) for x in lk[s]) / len(lk[s]) for s in starts] for f in ("luma", "detail", "motion")}
-    rl, rd, rm = (_ranks(starts, avg[f]) for f in ("luma", "detail", "motion"))
-    return min(starts, key=lambda s: (rl[s] + (rd[s] + rm[s]) / 2, s))
+    lo_, hi_ = min(avg["luma"]), max(avg["luma"])
+    nl = {s: (v - lo_) / (hi_ - lo_) if hi_ > lo_ else 0.0 for s, v in zip(starts, avg["luma"])}
+    rd, rm = _ranks(starts, avg["detail"]), _ranks(starts, avg["motion"])
+    out = {}
+    for i, s in enumerate(starts):
+        out[s] = dict(luma=avg["luma"][i], detail=avg["detail"][i], motion=avg["motion"][i],
+                      luma_n=nl[s], detail_r=rd[s], motion_r=rm[s],
+                      score=LUMA_WEIGHT * nl[s] + (rd[s] + rm[s]) / 2)
+    return out
 
 
 def whole_only(duration: float, window: float, edge: float = 2.0) -> bool:
@@ -352,8 +429,10 @@ def plan_segments(windows: List[Tuple[float, int]], looks: Dict[int, Look], dura
     limit = duration - window
     wanted: List[Tuple[str, Optional[float]]] = []
     inside = [(s, b) for s, b in windows if s + window <= duration + 0.01]
-    wanted.append(("最复杂", max(inside, key=lambda w: (w[1], -w[0]))[0] if inside else None))
-    wanted.append(("最暗", darkest_smooth(windows, looks, duration, window, edge)))
+    busiest = max(inside, key=lambda w: (w[1], -w[0]))[0] if inside else None
+    wanted.append(("最复杂", busiest))
+    wanted.append(("最暗", darkest_smooth(windows, looks, duration, window, edge,
+                                         [busiest] if busiest is not None else [])))
     for k in range(3):
         wanted.append((f"均匀{k + 1}", (k + 0.5) * duration / 3 - window / 2))
     placed: List[Segment] = []
