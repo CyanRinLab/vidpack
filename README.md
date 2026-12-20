@@ -9,14 +9,18 @@ vidpack/
 ├─ input/            把要压缩的视频放这里（可以有子文件夹）
 ├─ output/           压缩结果和续跑清单
 ├─ logs/             所有处理记录（运行后自动建立，不进 git）
-├─ vidpack.cmd       双击打开菜单（唯一入口）
+├─ vidpack-gui.cmd   双击打开窗口（图形界面）
+├─ vidpack.cmd       双击打开终端菜单（命令行界面）
 └─ app/              程序、配置和工具
 ```
 
 1. 把视频放进 `input/`
-2. 双击 `vidpack.cmd`，用 ↑↓ 选择、回车确认、Esc 返回上一级
+2. 双击 `vidpack-gui.cmd` 打开窗口（也可以把文件夹从资源管理器拖进窗口来设输入 / 输出文件夹），或者双击 `vidpack.cmd` 用终端菜单。两个入口功能相同、共用同一份设置
 3. 选一种开始方式，先看预览（要压几个、跳过几个、每个文件的新名字、类型、编码器和实际 CQ），确认后才开始
-4. 跑完显示汇总：成功、跳过、失败，每个文件实际用的 CQ，本次和累计节省了多少空间。然后可以打开输出文件夹、回主菜单或退出
+4. 压缩时显示每个文件和全部的进度、日志，随时可以停止（自动寻找 CQ 的试编码阶段也能立即停）
+5. 跑完显示汇总：成功、跳过、失败，每个文件实际用的 CQ，本次和累计节省了多少空间，可以直接打开输出文件夹
+
+窗口和终端菜单是同一套功能、同一份设置，结构如下（窗口里是左侧的“开始 / 定制 / 素材统计 / 处理记录”）。终端菜单用 ↑↓ 选择、回车确认、Esc 返回上一级：
 
 ```
 vidpack
@@ -51,15 +55,15 @@ vidpack
 | 高级 | 改了设置后已完成的文件 | 跳过 / 重压 |
 | 高级 | 输入、输出文件夹 | 默认 `input/` 和 `output/`，也可以输入别的路径 |
 
-菜单会记住上次的选择（存在 `app/settings.local.json` 的 `menu` 里）。菜单只是外壳：每个选项都转成和命令行一样的参数，预览里会显示等效命令。
+窗口和菜单会记住上次的选择（存在 `app/settings.local.json` 的 `menu` 里，两边共用）。它们只是外壳：每个选项都转成和命令行一样的参数，预览里会显示等效命令。
 
-菜单需要一个 Python 包 [questionary](https://pypi.org/project/questionary/)，第一次用前装一次（没装时双击 `vidpack.cmd` 也会提示）：
+窗口需要 Python 包 [pywebview](https://pywebview.flowrl.com/)（用 Windows 自带的 Edge WebView2 显示，Windows 11 已内置），终端菜单需要 [questionary](https://pypi.org/project/questionary/)。第一次用前装一次：
 
 ```powershell
 py -3 -m pip install -r app\requirements.txt
 ```
 
-不想装的话，可以在 `app` 文件夹里直接用下面的命令行，它不需要 questionary。
+只装 questionary 就只能用 `vidpack.cmd`，只装 pywebview 就只能用 `vidpack-gui.cmd`。两个都不想装的话，可以在 `app` 文件夹里直接用下面的命令行，它只用 Python 标准库。窗口只加载程序自带的本地页面，不联网。
 
 - 原视频**绝不修改、绝不删除**。`output/` 里的子文件夹结构和 `input/` 一样
 - 可以随时再运行：已经压过的文件按 `output/vidpack_manifest.json` 跳过，只压新放进来的
@@ -99,7 +103,7 @@ py -3 -m pip install -r app\requirements.txt
 - [FFmpeg](https://ffmpeg.org/) 含 ffprobe。查找顺序：`app/settings.local.json` 的 `tools.ffmpeg_dir` → `app/tools/` 文件夹 → PATH
 - [ExifTool](https://exiftool.org/)（可选，强烈建议）：放在 `app/tools/exiftool/exiftool.exe` 或 PATH。没有时跳过元数据补写，不会中断
 
-核心引擎和命令行只用 Python 标准库；只有菜单（`vidpack.cmd`）需要 questionary（见 `app/requirements.txt`）。
+核心引擎和命令行只用 Python 标准库；窗口需要 pywebview，终端菜单需要 questionary（见 `app/requirements.txt`）。
 
 ## 设置文件（在 app/ 里）
 
@@ -120,7 +124,8 @@ py -3 -m vidpack --aq                                   # 开 AQ
 py -3 -m vidpack --auto-cq                              # 自动寻找 CQ（目标 95 / 90，≥ 2 分钟，范围 24～36）
 py -3 -m vidpack --dry-run                              # 只看文件名计划
 py -3 -m vidpack --check                                # 检查工具和 GPU 编码器
-py -3 -m vidpack.menu                                   # 菜单（和双击 vidpack.cmd 一样）
+py -3 -m vidpack.gui                                    # 窗口（和双击 vidpack-gui.cmd 一样）
+py -3 -m vidpack.menu                                   # 终端菜单（和双击 vidpack.cmd 一样）
 ```
 
 | 选项 | 说明 |
@@ -189,7 +194,18 @@ py -3 -m vidpack.menu                                   # 菜单（和双击 vid
 
 所有面向用户的选项只在 `options.py` 里定义一次：命令行参数、终端菜单的行和选项、记住的设置（`settings.local.json`）、等效命令，都由它生成。显示条件（例如“自动寻找开了才显示目标”）、按 GPU / CPU 变化的文字、默认值来自 `settings.json` 的哪一项，全都写成数据，不写成函数。
 
-新增一个参数：在 `OPTIONS` 里加一条（键名、分组、类型、选项、默认值、命令行参数名、对应的 `JobOptions` 字段），再在引擎里读取这个字段。命令行和菜单会自动出现它。
+新增一个参数：在 `OPTIONS` 里加一条（键名、分组、类型、选项、默认值、命令行参数名、对应的 `JobOptions` 字段），再在引擎里读取这个字段。命令行、终端菜单和窗口会自动出现它。
+
+### 分层
+
+| 层 | 文件 | 做什么 |
+|---|---|---|
+| 引擎 | `app/vidpack/core/` | 扫描、命名、编码、自动寻找、记录。不打印，通过事件报告进度，通过 CancelToken 停止 |
+| 选项表 | `app/vidpack/options.py` | 所有选项的数据（见上） |
+| 应用层 | `app/vidpack/app.py` | 窗口和菜单共用：读写设置、检查编码器、生成预览、开始 / 停止运行、统计和记录表格。只返回数据，不画界面 |
+| 命令行 | `app/vidpack/cli.py` | `py -3 -m vidpack` |
+| 终端菜单 | `app/vidpack/menu.py` | questionary 外壳 |
+| 窗口 | `app/vidpack/gui.py` + `gui_assets/` | pywebview 外壳。页面（HTML / CSS / JS）内嵌进窗口，不开端口、不加载外部资源；JS 只按应用层给的数据画控件 |
 
 
 ```powershell
@@ -197,7 +213,7 @@ cd app
 py -3 -m unittest discover tests
 ```
 
-核心引擎（`app/vidpack/core`）和外壳（命令行、终端菜单）分开：引擎不打印任何东西，进度通过事件回调报告，停止通过 CancelToken（试编码期间也能立即停）。
+核心引擎（`app/vidpack/core`）和外壳（命令行、终端菜单、窗口）分开：引擎不打印任何东西，进度通过事件回调报告，停止通过 CancelToken（试编码期间也能立即停）。
 
 最早的 PowerShell 版脚本 `Compress-Videos.ps1` 已被 vidpack 取代并删除，编码参数已搬进 `app/presets.json`，需要时可以在 git 历史里找到。
 
