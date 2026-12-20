@@ -1,3 +1,5 @@
-# Only the interactive menu (vidpack.cmd / py -3 -m vidpack.menu) needs this.
-# The core engine and the command line use the Python standard library only.
+# Only the front ends need these; the core engine and the command line use the Python standard library only.
+# Window (vidpack-gui.cmd / py -3 -m vidpack.gui): needs the Microsoft Edge WebView2 runtime (built into Windows 11).
+pywebview>=5.4,<6
+# Terminal menu (vidpack.cmd / py -3 -m vidpack.menu).
 questionary>=2.0,<3

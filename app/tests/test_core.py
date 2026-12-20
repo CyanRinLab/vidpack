@@ -439,3 +439,22 @@ class TestManifest(unittest.TestCase):
             m.record("b.mov", 1, 1, "b.mp4", DISCARDED_LARGER, "k")
             self.assertIsNotNone(m.is_done("b.mov", 1, 1, Path(d)))
             self.assertIn("b.mp4", list(m.reserved_outputs()))
+
+
+class TestGuiPage(unittest.TestCase):
+    def test_page_is_self_contained(self):
+        """The window loads only its own inlined page: no external scripts, styles, frames or URLs."""
+        import re
+        from vidpack.gui import page_html
+        html = page_html()
+        self.assertIn("Content-Security-Policy", html)
+        self.assertNotIn('src="app.js"', html)
+        self.assertNotIn('href="app.css"', html)
+        self.assertIn("vp.on", html)
+        self.assertIsNone(re.search(r"(?:src|href)\s*=\s*[\"']?(?:https?:|//)", html))
+        self.assertIsNone(re.search(r"@import|url\(\s*[\"']?(?:https?:|//)", html))
+        self.assertNotIn("innerHTML", html)
+
+
+if __name__ == "__main__":
+    unittest.main()

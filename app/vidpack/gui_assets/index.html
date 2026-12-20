@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>vidpack</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+  <aside id="nav">
+    <div class="brand"><span class="logo">▶</span><span>vidpack</span><small id="version"></small></div>
+    <nav id="nav-items"></nav>
+    <div class="nav-foot" id="nav-foot"></div>
+  </aside>
+  <main id="main">
+    <div class="loading" id="boot"><div class="spinner"></div><div>正在检测工具和编码器……</div></div>
+  </main>
+</div>
+<div id="toasts"></div>
+<div id="drop-hint"><div>松开鼠标，设为<span id="drop-hint-target">输入文件夹</span></div></div>
+<script src="app.js"></script>
+</body>
+</html>
