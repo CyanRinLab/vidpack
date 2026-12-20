@@ -13,7 +13,7 @@ from time import monotonic
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .. import __version__
-from . import backends, metadata, quality
+from . import backends, compare, metadata, quality
 from .classify import Classification, classify
 from .config import default_paths, load_presets, load_settings, logs_dir
 from .events import (ERROR, WARNING, ST_CANCELLED, ST_FAILED, ST_LARGER, ST_OK, ST_SKIPPED, BatchFinished, BatchPlanned,
@@ -47,8 +47,9 @@ class JobOptions:
     aq: bool = False                      # GPU: spatial+temporal AQ; CPU: stronger AQ. Off in test mode.
     auto_cq: bool = False                 # search the CQ per video. Off in test mode.
     target_mean: Optional[float] = None   # None = settings auto_cq.*
-    target_low: Optional[float] = None
+    target_p5: Optional[float] = None
     auto_min_seconds: Optional[float] = None
+    full_check: bool = False              # after an auto CQ encode: VMAF of the whole file, every 5th frame
     auto_range: Optional[Tuple[int, int]] = None   # None = preset quality - range_below .. + range_above
 
 
@@ -67,9 +68,6 @@ class Item:
     bonus: int = 0
     encoder_label: str = ""              # e.g. "NVENC HEVC CQ 29"
     q_plan: str = "preset"               # preset | auto | short | hdr
-    start_q: int = 0                     # first trial of the automatic search
-    step: int = 3
-    start_note: str = ""
     iso: Optional[int] = None
     class_key: str = ""
     bpp: Optional[float] = None          # source bits per pixel per frame
@@ -151,6 +149,30 @@ def source_bpp(info: MediaInfo) -> Optional[float]:
     if not (rate and w and h and fps):
         return None
     return rate / (w * h * fps)
+
+
+def quality_plan(copy: bool, auto_on: bool, hdr_type: str, base: str, duration: float,
+                 min_seconds: float) -> str:
+    """copy | hdr | short | auto | preset. HDR (HLG / PQ / Dolby Vision) always uses the preset."""
+    if copy:
+        return "copy"
+    if not auto_on:
+        return "preset"
+    if hdr_type in ("HDR", "HLG", "DV") or base in ("HDR", "HLG"):
+        return "hdr"
+    if duration < min_seconds:
+        return "short"
+    return "auto"
+
+
+def _fmt_mmss_ms(sec: float) -> str:
+    m, s = divmod(max(0.0, sec), 60)
+    return f"{int(m)}:{s:06.3f}"
+
+
+def _worst_text(worst) -> Optional[str]:
+    """[(source second, score), ...] -> "84.51@2:46.116, 85.04@0:44.077"."""
+    return ", ".join(f"{v:.2f}@{_fmt_mmss_ms(t)}" for t, v in worst) if worst else None
 
 
 def _fmt_mmss(sec: float) -> str:
@@ -265,18 +287,20 @@ class BatchRunner:
         lo, hi = opt.auto_range or (base - int(ac.get("range_below", 5)), base + int(ac.get("range_above", 7)))
         self.auto_cfg = {
             "target_mean": float(opt.target_mean if opt.target_mean is not None else ac.get("target_mean", 95)),
-            "target_low": float(opt.target_low if opt.target_low is not None else ac.get("target_low", 90)),
+            "target_p5": float(opt.target_p5 if opt.target_p5 is not None else ac.get("target_p5", 90)),
             "pct": float(ac.get("low_percentile", 5)),
             "min_seconds": float(opt.auto_min_seconds if opt.auto_min_seconds is not None
-                                 else ac.get("min_duration_seconds", 120)),
+                                 else ac.get("min_duration_seconds", 0)),
             "lo": min(lo, hi), "hi": max(lo, hi),
-            "seg": float(ac.get("segment_seconds", 4)), "max_trials": int(ac.get("max_trials", 4)),
+            "seg": float(ac.get("segment_seconds", 4)),
             "scale": int(ac.get("vmaf_scale_height", 1080)) or None, "model": ac.get("vmaf_model", "vmaf_v0.6.1"),
-            "final_check": bool(ac.get("final_check", True)),
+            "eye_below": float(ac.get("eye_check_below", 85)),
+            "full_check": bool(opt.full_check),
+            "full_sub": max(1, int(ac.get("full_check_subsample", 5))),
         }
         c = self.auto_cfg
         self.settings_key = (f"{self.preset_key} q{base}{opt.quality_offset:+d}" + (" aq" if self.aq_applied else "")
-                             + (f" auto{c['target_mean']:g}/{c['target_low']:g}@{c['lo']}-{c['hi']}"
+                             + (f" auto{c['target_mean']:g}/{c['target_p5']:g}@{c['lo']}-{c['hi']}"
                                 if self.auto_on else ""))
         m = re.search(r"(\S+)\s*\{q\}", self.preset["label"])
         self.q_word = m.group(1) if m else "Q"                 # "CQ" or "CRF"
@@ -285,6 +309,11 @@ class BatchRunner:
 
     def _label(self, q: int) -> str:
         return f"{self.enc_name} {self.q_word} {q}"
+
+    def min_text(self) -> str:
+        """Which lengths are searched, as text."""
+        m = self.auto_cfg["min_seconds"]
+        return "所有长度的 SDR 视频" if m <= 0 else f"≥ {m:g} 秒的 SDR 视频"
 
     def _plan_quality(self, it: Item):
         """Decide per file: preset quality, or an automatic search (and from where to start it)."""
@@ -296,23 +325,8 @@ class BatchRunner:
         it.q_plan = "preset"
         it.bpp = source_bpp(info)
         it.efficient = self._efficient(info, it.bpp)
-        if it.efficient and not self.opt.test_seconds:
-            it.q_plan = "copy"
-        elif self.auto_on:
-            if cls.type in ("HDR", "HLG", "DV") or cls.base in ("HDR", "HLG"):
-                it.q_plan = "hdr"
-            elif info.duration < c["min_seconds"]:
-                it.q_plan = "short"
-            else:
-                it.q_plan = "auto"
-                st = self.history.start_point(it.class_key, self.preset_key, self.aq_applied)
-                if st and st.mean_q is not None:
-                    it.start_q = int(round(st.mean_q))
-                    it.step = max(1, min(4, int(round(st.std_q or 0)) + 1))
-                    it.start_note = f"同类 {st.searched} 个平均 {st.mean_q:.1f}±{st.std_q or 0:.1f}"
-                else:
-                    it.start_q, it.step, it.start_note = self.preset["quality"], 3, "预设值"
-                it.start_q = max(c["lo"], min(c["hi"], it.start_q))
+        it.q_plan = quality_plan(bool(it.efficient and not self.opt.test_seconds), self.auto_on,
+                                 cls.type, cls.base, info.duration, c["min_seconds"])
         it.encoder_label = {"auto": f"{self.enc_name} 自动", "copy": "直接复制"}.get(it.q_plan) \
             or self._label(it.quality)
 
@@ -333,7 +347,7 @@ class BatchRunner:
         if it.q_plan == "copy":
             return f"不重压，直接复制原片：{it.efficient}"
         if it.q_plan == "auto":
-            return f"自动（{w} {c['lo']}～{c['hi']}，起点 {it.start_q}）"
+            return f"自动（{w} {c['lo']}～{c['hi']}，二分法）" + ("，整片校验" if c["full_check"] else "")
         extra = []
         if it.bonus:
             extra.append(f"{it.cls.chroma} {it.bonus:+d}")
@@ -413,8 +427,9 @@ class BatchRunner:
         manifest, items = plan.manifest, plan.items
         c = self.auto_cfg
         rep.info(f"编码   : {plan.backend_label} / {plan.preset_key}  "
-                 + (f"自动寻找 {self.q_word}（VMAF 平均 ≥ {c['target_mean']:g}，第{c['pct']:g}百分位 ≥ {c['target_low']:g}，"
-                    f"≥ {c['min_seconds']:g} 秒的 SDR 视频，范围 {c['lo']}～{c['hi']}）" if self.auto_on
+                 + (f"自动寻找 {self.q_word}（每段 VMAF 平均 ≥ {c['target_mean']:g} 且第{c['pct']:g}百分位 ≥ "
+                    f"{c['target_p5']:g}，{self.min_text()}，范围 {c['lo']}～{c['hi']}"
+                    + ("，整片校验" if c["full_check"] else "") + "）" if self.auto_on
                     else f"基准 {self.q_word} {self.preset['quality']}  质量偏移 {opt.quality_offset:+d}")
                  + ("  AQ 开" if self.aq_applied else "")
                  + (f"  测试模式：每个文件只压前 {opt.test_seconds} 秒" if opt.test_seconds else ""))
@@ -562,21 +577,32 @@ class BatchRunner:
         if info.is_vfr:
             rep.info("  可变帧率：保留原始时间戳")
 
-        search, seg_starts = None, []
+        search = None
+        check: Dict[str, Any] = {}             # auto CQ extras for the record: segments, eye check, full check
         if it.q_plan == "auto":
             try:
-                search, seg_starts = self._search_q(it, gop, color_args)
+                search, segs, secs = self._search_q(it, gop, color_args)
+                check.update(segments=segs, search_seconds=secs)
                 q, bonus = search.q, 0
                 bt = search.best_trial
+                c = self.auto_cfg
+                limit = self._limit_text(search)
+                check["limit"] = limit
                 if search.reached:
                     res.q_note = f"自动，试 {len(search.trials)} 次"
-                    rep.info(f"  → 采用 {self.q_word} {q}（满足目标的最大值，试编码 {len(search.trials)} 次）")
+                    rep.info(f"  → 采用 {self.q_word} {q}（每段都达标的最大值，试编码 {len(search.trials)} 次，"
+                             f"{_fmt_time(secs)}）；{limit}")
                 else:
-                    res.q_note = "未达目标，用范围下限"
-                    msg = (f"范围内都达不到目标，用 {self.q_word} {q}；试过最好 VMAF {bt.mean:.2f} / "
-                           f"第{self.auto_cfg['pct']:g}百分位 {bt.low:.2f}")
+                    res.q_note = "未达标，用范围下限"
+                    msg = (f"未达标：范围内没有每段都达标的 {self.q_word}，用 {self.q_word} {q}；试过最好的一档 "
+                           f"VMAF {bt.mean:.2f} / 第{c['pct']:g}百分位 {bt.low:.2f}；{limit}")
                     rep.warning("  " + msg)
                     res.notes.append(msg)
+                worst = bt.worst(3) if bt else []
+                check["worst"] = worst
+                if worst and worst[0][1] < c["eye_below"]:
+                    check["eye"] = (f"样片最低帧 {worst[0][1]:.2f}（{_fmt_mmss_ms(worst[0][0])}）"
+                                    f"低于 {c['eye_below']:g}")
             except (RuntimeError, OSError, ValueError) as e:
                 search = None
                 res.q_note = "自动寻找失败，用预设"
@@ -590,6 +616,9 @@ class BatchRunner:
                 res.q_note += f"，偏移 {opt.quality_offset:+d}"
         if it.q_plan == "hdr":
             res.notes.append("HDR 跳过自动寻找")
+        if check.get("eye"):
+            rep.warning(f"  需肉眼检查：{check['eye']}（只是提示，不影响选择）")
+            res.notes.append(f"需肉眼检查：{check['eye']}")
         res.quality = q
         res.encoder = self._label(q)
         v_args = [str(a).format(q=q, gop=gop) for a in self.v_template]
@@ -637,7 +666,7 @@ class BatchRunner:
             rep.error(f"  失败：{last}")
             if not opt.test_seconds:
                 manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, FAILED, self.settings_key)
-            self._record(it, res, search, None)
+            self._record(it, res, search, check)
             rep.emit(FileFinished(idx, res))
             return res
 
@@ -654,9 +683,8 @@ class BatchRunner:
 
         # ---- checks ----
         self._verify(it, out_path, expect, res)
-        check = None
-        if search is not None and self.auto_cfg["final_check"] and seg_starts:
-            check = self._final_check(it, out_path, seg_starts[0])
+        if search is not None:
+            self._after_auto(it, out_path, res, check)
 
         out_size = out_path.stat().st_size
         in_size = it.stat.st_size
@@ -769,29 +797,33 @@ class BatchRunner:
         return args
 
     def _search_q(self, it: Item, gop: int, color_args: List[str]):
-        """Encode a few sample segments at trial quality values and measure them with VMAF.
-        Returns (SearchResult, segment starts with the busiest first)."""
+        """Encode the sample segments at trial quality values and measure each with VMAF (bisection,
+        see quality.bisect_search). Returns (SearchResult, the segments, seconds it took)."""
         c, info, rep = self.auto_cfg, it.info, self.rep
-        win = c["seg"]
-        windows = quality.complexity_windows(self.tools.ffprobe, it.src, info.video["index"], info.duration, win,
-                                             cancel=self.cancel)
-        starts = quality.pick_segments(windows, info.duration, quality.segment_count(info.duration), win)
-        busy = dict(windows)
-        starts.sort(key=lambda s: -busy.get(s, 0))           # busiest first: used for the final check
-        rep.info(f"  自动寻找 {self.q_word}：{len(starts)} 段样片（{'、'.join(_fmt_mmss(x) for x in sorted(starts))}，"
-                 f"各 {win:g} 秒），范围 {c['lo']}～{c['hi']}，起点 {it.start_q}（{it.start_note}），"
-                 f"目标 VMAF 平均 ≥ {c['target_mean']:g} 且第{c['pct']:g}百分位 ≥ {c['target_low']:g}")
-        vidx = info.video["index"]
+        t_start = monotonic()
+        win, vidx = c["seg"], info.video["index"]
+        windows = quality.complexity_windows(self.tools.ffprobe, it.src, vidx, info.duration, win, cancel=self.cancel)
+        looks = {}
+        if not quality.whole_only(info.duration, win):
+            looks = quality.look_per_second(self.tools.ffmpeg, it.src, vidx, cancel=self.cancel)
+        segs = quality.plan_segments(windows, looks, info.duration, win)
+        fps = info.fps or 30.0
+        if len(segs) == 1:
+            where = f"视频太短，切不出 5 段不重叠的样片：用整片（{info.duration:.1f} 秒）"
+        else:
+            where = "5 段样片 " + "、".join(f"{g.kind} {_fmt_mmss(g.start)}" for g in segs) + f"，各 {win:g} 秒"
+        rep.info(f"  自动寻找 {self.q_word}：{where}；范围 {c['lo']}～{c['hi']}，二分法；"
+                 f"每段都要 VMAF 平均 ≥ {c['target_mean']:g} 且第{c['pct']:g}百分位 ≥ {c['target_p5']:g}")
 
         with tempfile.TemporaryDirectory(prefix="vidpack_cq_") as work:
             def measure(q: int) -> quality.Trial:
                 if self.cancel.cancelled:
                     raise KeyboardInterrupt
-                t0, frames, size = monotonic(), [], 0
+                t0, frames, size, results = monotonic(), [], 0, []
                 v_args = [str(a).format(q=q, gop=gop) for a in self.v_template]
-                for i, st in enumerate(starts):
+                for i, g in enumerate(segs):
                     seg = Path(work) / f"q{q}_{i}.mp4"
-                    cut = ["-ss", f"{st:.3f}", "-t", f"{win:g}"]
+                    cut = [] if g.kind == "整片" else ["-ss", f"{g.start:.3f}", "-t", f"{g.length:g}"]
                     cmd = [self.tools.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
                            "-noautorotate", *cut, "-i", str(it.src), "-map", f"0:{vidx}", *v_args, *color_args,
                            "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-f", "mp4", str(seg)]
@@ -801,42 +833,84 @@ class BatchRunner:
                     size += seg.stat().st_size
                     vm = quality.vmaf(self.tools.ffmpeg, seg, it.src, Path(work), ref_args=cut, model=c["model"],
                                       scale_height=c["scale"], tag=f"q{q}_{i}", cancel=self.cancel)
-                    frames += vm.frames
                     seg.unlink()
-                if not frames:
-                    raise RuntimeError("VMAF 没有算出任何帧")
+                    if not vm.frames:
+                        raise RuntimeError(f"VMAF 没有算出任何帧（{g.kind}）")
+                    results.append(quality.SegResult(g.kind, g.start, vm.mean, vm.low(c["pct"]),
+                                                     [(g.start + n / fps, v) for n, v in vm.worst(3)]))
+                    frames += vm.frames
                 vr = quality.VmafResult(frames)
-                t = quality.Trial(q, vr.mean, vr.low(c["pct"]), size, monotonic() - t0)
-                ok = t.margin(c["target_mean"], c["target_low"]) >= 0
-                rep.info(f"    试 {self.q_word} {q}：VMAF 平均 {t.mean:.2f} / 第{c['pct']:g}百分位 {t.low:.2f}，"
-                         f"样片 {size / 2**20:.1f} MB，{'达标' if ok else '未达标'}（{t.seconds:.0f} 秒）")
+                t = quality.Trial(q, vr.mean, vr.low(c["pct"]), size, monotonic() - t0, results)
+                ok = t.margin(c["target_mean"], c["target_p5"]) >= 0
+                rep.info(f"    试 {self.q_word} {q}：{'达标' if ok else '未达标'}（{t.seconds:.0f} 秒）  "
+                         + "  ".join(f"{x.kind} {x.mean:.2f}/{x.low:.2f}" for x in results))
                 return t
 
-            result = quality.interp_search(measure, c["lo"], c["hi"], it.start_q, it.step,
-                                           c["target_mean"], c["target_low"], c["max_trials"])
-        return result, starts
+            result = quality.bisect_search(measure, c["lo"], c["hi"], c["target_mean"], c["target_p5"])
+        return result, segs, monotonic() - t_start
 
-    def _final_check(self, it: Item, out_path: Path, start: float) -> Optional[quality.Trial]:
-        """VMAF of the finished file on the busiest sample segment."""
-        c = self.auto_cfg
-        cut = ["-ss", f"{start:.3f}", "-t", f"{c['seg']:g}"]
-        try:
-            with tempfile.TemporaryDirectory(prefix="vidpack_check_") as work:
-                vm = quality.vmaf(self.tools.ffmpeg, out_path, it.src, Path(work), ref_args=cut, dist_args=cut,
-                                  model=c["model"], scale_height=c["scale"], tag="check", cancel=self.cancel)
-        except Cancelled:
-            self.rep.info("  已停止：跳过画质抽检（这个文件已经压完，保留）")
-            return None
-        except (RuntimeError, OSError, ValueError) as e:
-            self.rep.warning(f"  最终画质抽检失败：{e}")
-            return None
-        t = quality.Trial(0, vm.mean, vm.low(c["pct"]))
-        self.rep.info(f"  抽检（{_fmt_mmss(start)} 起 {c['seg']:g} 秒，最复杂的一段）：VMAF 平均 {t.mean:.2f} / "
-                      f"第{c['pct']:g}百分位 {t.low:.2f}")
-        return t
+    def _limit_text(self, search) -> str:
+        """Which segment kept the CQ from going higher, e.g. "卡住的：CQ 31 最暗 第5百分位 89.20"."""
+        c, w = self.auto_cfg, self.q_word
+        g = search.limit
+        if g is None:
+            return f"已到范围上限 {w} {c['hi']}"
+        lack_mean, lack_low = g.mean - c["target_mean"], g.low - c["target_p5"]
+        what = (f"第{c['pct']:g}百分位 {g.low:.2f}" if lack_low <= lack_mean else f"平均 {g.mean:.2f}")
+        return f"卡住的：{w} {search.limit_q} {g.kind} {what}"
+
+    def _after_auto(self, it: Item, out_path: Path, res: FileResult, check: Dict[str, Any]):
+        """After an auto CQ encode: the optional whole-file check, then comparison screenshots
+        when something needs a look. Never changes the file."""
+        c, rep = self.auto_cfg, self.rep
+        fps = it.info.fps or 30.0
+        if c["full_check"]:
+            t0 = monotonic()
+            try:
+                with tempfile.TemporaryDirectory(prefix="vidpack_full_") as work:
+                    vm = quality.vmaf(self.tools.ffmpeg, out_path, it.src, Path(work), model=c["model"],
+                                      scale_height=c["scale"], tag="full", subsample=c["full_sub"],
+                                      cancel=self.cancel)
+                if not vm.frames:
+                    raise RuntimeError("VMAF 没有算出任何帧")
+                full = dict(mean=vm.mean, low=vm.low(c["pct"]), frames=len(vm.frames),
+                            worst=[(n / fps, v) for n, v in vm.worst(3)], seconds=monotonic() - t0)
+                check["full"] = full
+                rep.info(f"  整片校验（每 {c['full_sub']} 帧测 1 帧，{full['frames']} 帧，{_fmt_time(full['seconds'])}）："
+                         f"VMAF 平均 {full['mean']:.2f} / 第{c['pct']:g}百分位 {full['low']:.2f}；最低 "
+                         + "、".join(f"{v:.2f}（{_fmt_mmss_ms(t)}）" for t, v in full["worst"]))
+                below = []
+                if full["mean"] < c["target_mean"] or full["low"] < c["target_p5"]:
+                    below.append(f"整片 {full['mean']:.2f}/{full['low']:.2f} 低于目标")
+                if full["worst"] and full["worst"][0][1] < c["eye_below"]:
+                    below.append(f"整片最低帧 {full['worst'][0][1]:.2f}（{_fmt_mmss_ms(full['worst'][0][0])}）"
+                                 f"低于 {c['eye_below']:g}")
+                if below:
+                    msg = "，".join(below)
+                    check["eye"] = (check["eye"] + "；" + msg) if check.get("eye") else msg
+                    rep.warning(f"  需肉眼检查：{msg}（只是提示，不重压）")
+                    res.notes.append(f"需肉眼检查：{msg}")
+            except Cancelled:
+                rep.info("  已停止：跳过整片校验（这个文件已经压完，保留）")
+                return
+            except (RuntimeError, OSError, ValueError) as e:
+                rep.warning(f"  整片校验失败：{e}")
+        if check.get("eye"):
+            times = [t for t, _ in (check.get("full") or {}).get("worst") or check.get("worst") or []]
+            folder = logs_dir(self.settings) / "compare" / out_path.stem
+            try:
+                shots = compare.shots(self.tools.ffmpeg, it.src, out_path, times, folder, cancel=self.cancel)
+            except Cancelled:
+                rep.info("  已停止：跳过对比截图")
+                return
+            except OSError as e:
+                rep.warning(f"  对比截图失败：{e}")
+                return
+            check["shots"] = folder
+            rep.info(f"  对比截图 → {folder}：" + "；".join(x.describe() for x in shots))
 
     # ------------------------------------------------------------------ history
-    def _record(self, it: Item, res: FileResult, search, check):
+    def _record(self, it: Item, res: FileResult, search, check: Optional[Dict[str, Any]]):
         info, cls, c, opt = it.info, it.cls, self.auto_cfg, self.opt
         v = info.video
         w, h = int(v.get("width") or 0), int(v.get("height") or 0)
@@ -845,6 +919,8 @@ class BatchRunner:
         else:
             src = it.q_plan
         bt = search.best_trial if search else None
+        ck = check or {}
+        full = ck.get("full")
         gpu, driver = gpu_info()
         rec = dict(
             source=it.rel, output=res.out_name, camera=cls.device_name or cls.device_code, iso=it.iso,
@@ -856,15 +932,27 @@ class BatchRunner:
             base_q=self.preset["quality"], offset=opt.quality_offset, final_q=res.quality, q_source=src,
             aq=int(self.aq_applied), auto_cq=int(self.auto_on),
             target_mean=c["target_mean"] if self.auto_on else None,
-            target_low=c["target_low"] if self.auto_on else None,
+            target_p5=c["target_p5"] if self.auto_on else None,
             best_trial_mean=round(bt.mean, 3) if bt else None, best_trial_low=round(bt.low, 3) if bt else None,
             out_bytes=res.out_size or None, ratio=res.ratio, seconds=round(res.seconds, 1) if res.seconds else None,
-            check_mean=round(check.mean, 3) if check else None, check_low=round(check.low, 3) if check else None,
+            search_seconds=round(ck["search_seconds"], 1) if ck.get("search_seconds") else None,
+            segments="、".join(f"{g.kind}@{_fmt_mmss(g.start)}" for g in ck.get("segments") or []) or None,
+            limit_segment=ck.get("limit"), worst_frames=_worst_text(ck.get("worst")),
+            needs_eye_check=ck.get("eye"),
+            full_mean=round(full["mean"], 3) if full else None, full_p5=round(full["low"], 3) if full else None,
+            full_worst=_worst_text(full.get("worst")) if full else None,
+            full_seconds=round(full["seconds"], 1) if full else None,
             status=res.status, test_seconds=opt.test_seconds or 0, notes="；".join(res.notes),
             vidpack_version=__version__, ffmpeg_version=self.tools.ffmpeg_version, gpu=gpu, driver=driver,
             class_key=it.class_key)
         trials = [dict(q=t.q, vmaf_mean=round(t.mean, 3), vmaf_low=round(t.low, 3), sample_bytes=t.size,
-                       seconds=round(t.seconds, 1)) for t in (search.trials if search else [])]
+                       seconds=round(t.seconds, 1),
+                       passed=t.margin(c["target_mean"], c["target_p5"]) >= 0,
+                       segments=[dict(kind=g.kind, start=round(g.start, 3), vmaf_mean=round(g.mean, 3),
+                                      vmaf_low=round(g.low, 3),
+                                      vmaf_min=round(g.worst[0][1], 3) if g.worst else None)
+                                 for g in t.segments])
+                  for t in (search.trials if search else [])]
         try:
             self.history.add(rec, trials)
         except (OSError, Exception) as e:   # sqlite3.Error, a CSV opened in Excel (locked) ...

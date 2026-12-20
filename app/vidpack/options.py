@@ -40,9 +40,12 @@ GROUPS: List[Dict[str, Any]] = [
     {"key": "quality", "label": "质量"},
     {"key": "auto", "label": "自动寻找 CQ", "submenu": True,
      "summary": [{"if": {"auto_cq": False}, "text": "关（用预设 {q_word}）"},
-                 {"text": "开：VMAF ≥ {target_mean:g}，第5百分位 ≥ {target_low:g}，≥ {auto_min}，{q_word} {lo}～{hi}"}],
-     "help": "按场景和时间抽 3～5 段样片，2～4 次试编码找出满足画质目标的最大 {q_word}。"
-             "HDR（HLG / PQ / 杜比视界）和短视频直接用预设；寻找时不用质量偏移和 4:2:2 加成。"},
+                 {"if": {"full_check": True},
+                  "text": "开：每段 VMAF ≥ {target_mean:g}，第5百分位 ≥ {target_p5:g}，{auto_min}，{q_word} {lo}～{hi}，整片校验"},
+                 {"text": "开：每段 VMAF ≥ {target_mean:g}，第5百分位 ≥ {target_p5:g}，{auto_min}，{q_word} {lo}～{hi}"}],
+     "help": "抽 5 段样片（3 段均匀分布 + 最复杂 + 最暗最平滑），每段都要分别达标；用二分法逐档试编码，"
+             "找出满足画质目标的最大 {q_word}。切不出 5 段（短于 24 秒）的视频用整片当样片。"
+             "HDR（HLG / PQ / 杜比视界）直接用预设；寻找时不用质量偏移和 4:2:2 加成。"},
     {"key": "advanced", "label": "高级", "submenu": True,
      "summary": "压完更大时{larger_short} · 源已高效时{efficient_short} · 已完成的{redo_short}",
      "help": "文件处理方式和输入、输出文件夹。"},
@@ -102,30 +105,32 @@ OPTIONS: List[Dict[str, Any]] = [
      "cli": {"flag": "--auto-cq", "switch": True},
      "cli_help": "按画质目标为每个视频自动寻找 CQ（默认关；快速测试时固定关）",
      "job": "auto_cq"},
-    {"key": "target_mean", "group": "auto", "label": "VMAF 平均目标", "type": "number", "default": 95.0,
+    {"key": "target_mean", "group": "auto", "label": "VMAF 平均目标", "type": "number", "default": 93.0,
      "default_from": "auto_cq.target_mean", "show_if": {"auto_cq": True},
-     "suggest": [{"value": 93.0, "label": "93 — 更省空间"}, {"value": 95.0, "label": "95"},
-                 {"value": 97.0, "label": "97 — 更高画质"}],
+     "suggest": [{"value": 90.0, "label": "90 — 更省空间"}, {"value": 93.0, "label": "93"},
+                 {"value": 95.0, "label": "95 — 更高画质"}],
      "custom": {"min": 50, "max": 100, "unit": ""},
-     "cli": {"flag": "--target-vmaf", "metavar": "N"}, "cli_help": "自动寻找：VMAF 平均目标（默认 95）",
+     "help": "每一段样片的 VMAF 均值都要达到。",
+     "cli": {"flag": "--target-vmaf", "metavar": "N"}, "cli_help": "自动寻找：每段 VMAF 均值目标（默认 93）",
      "job": "target_mean"},
-    {"key": "target_low", "group": "auto", "label": "第 5 百分位帧目标", "type": "number", "default": 90.0,
-     "default_from": "auto_cq.target_low", "show_if": {"auto_cq": True},
+    {"key": "target_p5", "group": "auto", "label": "第 5 百分位帧目标", "type": "number", "default": 90.0,
+     "default_from": "auto_cq.target_p5", "show_if": {"auto_cq": True}, "old_keys": ["target_low"],
      "suggest": [{"value": 88.0, "label": "88 — 更省空间"}, {"value": 90.0, "label": "90"},
                  {"value": 93.0, "label": "93 — 更高画质"}],
      "custom": {"min": 50, "max": 100, "unit": ""},
-     "help": "最差的 5% 画面也要达到的分数，防止个别场景明显变糊。",
-     "cli": {"flag": "--target-low", "metavar": "N"}, "cli_help": "自动寻找：第 5 百分位帧目标（默认 90）",
-     "job": "target_low"},
-    {"key": "auto_min_seconds", "group": "auto", "label": "长度阈值", "type": "number", "default": 120.0,
+     "help": "每一段样片里最差的 5% 画面也要达到的分数，防止个别场景明显变糊。",
+     "cli": {"flag": "--target-p5", "old_flags": ["--target-low"], "metavar": "N"},
+     "cli_help": "自动寻找：每段第 5 百分位帧目标（默认 90）",
+     "job": "target_p5"},
+    {"key": "auto_min_seconds", "group": "auto", "label": "长度阈值", "type": "number", "default": 0.0,
      "default_from": "auto_cq.min_duration_seconds", "show_if": {"auto_cq": True},
-     "suggest": [{"value": 0.0, "label": "0 — 所有 SDR 视频都寻找"}, {"value": 60.0, "label": "1 分钟"},
-                 {"value": 120.0, "label": "2 分钟"}, {"value": 180.0, "label": "3 分钟"},
-                 {"value": 300.0, "label": "5 分钟"}, {"value": 600.0, "label": "10 分钟"}],
+     "suggest": [{"value": 0.0, "label": "0 — 所有 SDR 视频都寻找"}, {"value": 30.0, "label": "30 秒"},
+                 {"value": 60.0, "label": "1 分钟"}, {"value": 120.0, "label": "2 分钟"},
+                 {"value": 300.0, "label": "5 分钟"}],
      "custom": {"min": 0, "max": 600, "unit": "分钟", "scale": 60},
-     "help": "更短的视频直接用预设 {q_word}。",
+     "help": "更短的视频直接用预设 {q_word}。切不出 5 段不重叠样片的短片，用整片当唯一的样片。",
      "cli": {"flag": "--auto-min-seconds", "metavar": "S"},
-     "cli_help": "自动寻找：短于这个长度的视频直接用预设（默认 120 秒）",
+     "cli_help": "自动寻找：短于这个长度的视频直接用预设（默认 0 = 都寻找）",
      "job": "auto_min_seconds"},
     {"key": "auto_range_rel", "group": "auto", "label": "搜索范围", "type": "qrange", "default": [-5, 7],
      "default_from": ["auto_cq.range_below", "auto_cq.range_above"], "default_sign": [-1, 1],
@@ -137,6 +142,15 @@ OPTIONS: List[Dict[str, Any]] = [
      "cli": {"flag": "--auto-range", "metavar": "LO-HI"},
      "cli_help": "自动寻找：CQ/CRF 搜索范围，例如 24-36（默认 预设-5 ～ 预设+7）",
      "job": "auto_range"},
+    {"key": "full_check", "group": "auto", "label": "整片校验", "type": "choice", "default": False,
+     "show_if": {"auto_cq": True},
+     "choices": [{"value": False, "label": "关", "help": "只看样片"},
+                 {"value": True, "label": "开", "help": "压完后每 5 帧测 1 帧整片 VMAF"}],
+     "help": "压完后对整片每 5 帧测 1 帧 VMAF，写进记录。低于目标只标“需肉眼检查”并生成对比截图，不重压。"
+             "会多花时间（大约整片解码一遍）。",
+     "cli": {"flag": "--full-check", "switch": True},
+     "cli_help": "自动寻找：压完后整片抽帧校验 VMAF（每 5 帧测 1 帧；只提示，不重压）",
+     "job": "full_check"},
 
     # ---------------------------------------------------------------- 高级
     {"key": "larger", "group": "advanced", "label": "压完比原文件大时", "type": "choice", "default": "copy",
@@ -295,12 +309,13 @@ def load_state(settings: Dict[str, Any], problems: Optional[List[str]] = None) -
     state = defaults(settings)
     saved = settings.get("menu", {}) or {}
     for o in OPTIONS:
-        if o.get("remember", True) and o["key"] in saved:
-            v = coerce(o, saved[o["key"]])
+        key = next((k for k in [o["key"], *o.get("old_keys", [])] if k in saved), None)  # old_keys: renamed
+        if o.get("remember", True) and key is not None:
+            v = coerce(o, saved[key])
             if valid(o, v):
                 state[o["key"]] = v
             elif problems is not None:
-                problems.append(f"{o['label']}：保存的值 {saved[o['key']]!r} 无效，已恢复默认（{_plain(o, state)}）")
+                problems.append(f"{o['label']}：保存的值 {saved[key]!r} 无效，已恢复默认（{_plain(o, state)}）")
     return state
 
 
@@ -357,13 +372,14 @@ def context(state: Dict[str, Any], presets: Dict[str, Any], dirs: Tuple[Any, Any
     off = state.get("quality_offset", 0)
     lo, hi = q_range(state, presets)
     mins = state.get("auto_min_seconds", 0) / 60
+    auto_min = "所有长度" if mins <= 0 else f"≥ {mins * 60:g} 秒" if mins < 1 else f"≥ {mins:g} 分钟"
     ctx: Dict[str, Any] = {
         "q_word": "CQ" if state["mode"] == "gpu" else "CRF",
         "base": base, "offset": off, "actual": base + off, "bonus": bonus,
         "q422": f"（4:2:2 素材 {base + off + bonus}）" if bonus else "",
         "lo": lo, "hi": hi,
-        "target_mean": state.get("target_mean", 0), "target_low": state.get("target_low", 0),
-        "auto_min": f"{mins:g} 分钟",
+        "target_mean": state.get("target_mean", 0), "target_p5": state.get("target_p5", 0),
+        "auto_min": auto_min,
         "in_dir": str(dirs[0]), "out_dir": str(dirs[1]),
     }
     for key in ("mode", "codec", "aq", "larger", "efficient", "redo_changed", "auto_cq"):
@@ -442,7 +458,7 @@ def add_arguments(ap) -> None:
         if cli.get("positional"):
             ap.add_argument(o["key"], nargs="?", metavar=cli.get("metavar", o["key"]), help=h)
             continue
-        flags = [cli["short"], cli["flag"]] if cli.get("short") else [cli["flag"]]
+        flags = ([cli["short"]] if cli.get("short") else []) + [cli["flag"], *cli.get("old_flags", [])]
         kw: Dict[str, Any] = {"dest": o["key"], "help": h}
         if cli.get("metavar"):
             kw["metavar"] = cli["metavar"]

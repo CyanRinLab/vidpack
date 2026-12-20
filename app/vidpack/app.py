@@ -221,8 +221,9 @@ class Session:
         todo, skipped, failed = plan.to_encode, plan.skipped, plan.failed
         if runner.auto_on:
             c = runner.auto_cfg
-            qdesc = (f"自动寻找 {runner.q_word}：VMAF 平均 ≥ {c['target_mean']:g}，第{c['pct']:g}百分位 ≥ "
-                     f"{c['target_low']:g}，≥ {c['min_seconds'] / 60:g} 分钟，范围 {c['lo']}～{c['hi']}")
+            qdesc = (f"自动寻找 {runner.q_word}：每段 VMAF 平均 ≥ {c['target_mean']:g}，第{c['pct']:g}百分位 ≥ "
+                     f"{c['target_p5']:g}，{runner.min_text()}，范围 {c['lo']}～{c['hi']}"
+                     + ("，整片校验" if c["full_check"] else ""))
         else:
             ctx = self.context(state)
             qdesc = f"基准 {ctx['q_word']} {ctx['base']}，偏移 {ctx['offset']:+d} → 实际 {ctx['q_word']} {ctx['actual']}"

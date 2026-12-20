@@ -65,7 +65,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="强制指定所有文件的类型（用于识别不了的 Log 素材等）")
     ap.add_argument("--dry-run", action="store_true", help="只显示文件名计划，不压缩")
     ap.add_argument("--check", action="store_true", help="显示找到的工具和 GPU 编码器是否可用，然后退出")
-    ap.add_argument("--settings", type=Path, help="settings.json 路径")
+    ap.add_argument("--settings", type=Path,
+                    help="另一个设置文件，叠加在 app/settings.json 和 settings.local.json 之上（只写要改的键）")
     ap.add_argument("--presets", type=Path, help="presets.json 路径")
     ap.add_argument("--no-color", action="store_true", help="不使用彩色输出")
     ap.add_argument("--version", action="version", version=f"vidpack {__version__}")

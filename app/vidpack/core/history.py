@@ -34,19 +34,23 @@ COLUMNS: List[Tuple[str, str]] = [
     ("src_kbps", "原码率(kbps)"), ("src_bytes", "原大小(字节)"), ("src_bpp", "源bpp"),
     ("encoder", "编码器"), ("preset", "预设"), ("base_q", "基准CQ"), ("offset", "偏移"), ("final_q", "实际CQ"),
     ("q_source", "CQ来源"), ("aq", "AQ"), ("auto_cq", "自动寻找CQ"),
-    ("target_mean", "目标VMAF平均"), ("target_low", "目标第5百分位"),
-    ("trial_count", "试编码次数"), ("trials", "试编码(CQ:平均/第5百分位/样片体积)"),
+    ("target_mean", "目标VMAF平均"), ("target_p5", "目标第5百分位"),
+    ("segments", "样片(种类@位置)"), ("search_seconds", "自动寻找耗时(秒)"),
+    ("trial_count", "试编码次数"), ("trials", "试编码(CQ 达标与否 [各段 平均/第5百分位])"),
     ("best_trial_mean", "试过最好VMAF平均"), ("best_trial_low", "试过最好第5百分位"),
+    ("limit_segment", "卡住的片段"), ("worst_frames", "样片最低3帧(分数@原片时间)"),
+    ("needs_eye_check", "需肉眼检查"),
+    ("full_mean", "整片校验VMAF平均"), ("full_p5", "整片校验第5百分位"),
+    ("full_worst", "整片校验最低3帧(分数@原片时间)"), ("full_seconds", "整片校验耗时(秒)"),
     ("out_bytes", "输出大小(字节)"), ("ratio", "压缩率"), ("seconds", "耗时(秒)"),
-    ("check_mean", "抽检VMAF平均"), ("check_low", "抽检第5百分位"),
     ("status", "状态"), ("test_seconds", "测试秒数"), ("notes", "备注"),
     ("vidpack_version", "vidpack版本"), ("ffmpeg_version", "FFmpeg版本"), ("gpu", "显卡"), ("driver", "显卡驱动"),
     ("class_key", "素材类别"),
 ]
 INT_COLS = {"iso", "bit_depth", "width", "height", "src_kbps", "src_bytes", "base_q", "offset", "final_q", "trial_count",
             "out_bytes", "aq", "auto_cq", "test_seconds"}
-REAL_COLS = {"src_bpp", "fps", "duration_s", "target_mean", "target_low", "best_trial_mean", "best_trial_low",
-             "ratio", "seconds", "check_mean", "check_low"}
+REAL_COLS = {"src_bpp", "fps", "duration_s", "target_mean", "target_p5", "best_trial_mean", "best_trial_low",
+             "ratio", "seconds", "search_seconds", "full_mean", "full_p5", "full_seconds"}
 
 
 # ---------------------------------------------------------------------- classes
@@ -138,6 +142,8 @@ class History:
                 con.execute(f"ALTER TABLE videos ADD COLUMN {c}")
         con.execute("CREATE TABLE IF NOT EXISTS trials (video_id INTEGER REFERENCES videos(id), "
                     "q INTEGER, vmaf_mean REAL, vmaf_low REAL, sample_bytes INTEGER, seconds REAL)")
+        con.execute("CREATE TABLE IF NOT EXISTS trial_segments (video_id INTEGER REFERENCES videos(id), "
+                    "q INTEGER, kind TEXT, start_s REAL, vmaf_mean REAL, vmaf_low REAL, vmaf_min REAL)")
         return con
 
     def add(self, record: Dict[str, Any], trials: Iterable[Dict[str, Any]] = ()):
@@ -145,8 +151,7 @@ class History:
         rec = {c: record.get(c) for c, _ in COLUMNS}
         rec["processed_at"] = rec["processed_at"] or datetime.now().isoformat(timespec="seconds")
         rec["trial_count"] = len(trials)
-        rec["trials"] = "; ".join(f"{t['q']}:{t['vmaf_mean']:.2f}/{t['vmaf_low']:.2f}/"
-                                  f"{t['sample_bytes'] / 2**20:.1f}MB" for t in trials)
+        rec["trials"] = "; ".join(_trial_text(t) for t in trials)
         con = self._connect()
         try:
             cur = con.execute(f"INSERT INTO videos ({', '.join(rec)}) VALUES ({', '.join('?' * len(rec))})",
@@ -155,6 +160,9 @@ class History:
             con.executemany("INSERT INTO trials VALUES (?, ?, ?, ?, ?, ?)",
                             [(vid, t["q"], t["vmaf_mean"], t["vmaf_low"], t["sample_bytes"], t.get("seconds"))
                              for t in trials])
+            con.executemany("INSERT INTO trial_segments VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            [(vid, t["q"], g["kind"], g["start"], g["vmaf_mean"], g["vmaf_low"], g.get("vmaf_min"))
+                             for t in trials for g in t.get("segments") or []])
             con.commit()
         finally:
             con.close()
@@ -221,6 +229,15 @@ class History:
             if s.class_key == ck and s.preset == preset and s.searched >= MIN_CLASS_SAMPLES:
                 return s
         return None
+
+
+def _trial_text(t: Dict[str, Any]) -> str:
+    """"31 未达标 [均匀1 95.10/92.00, 最暗 92.80/89.20, ...]"; without segments the old pooled form."""
+    segs = t.get("segments") or []
+    if not segs:
+        return f"{t['q']}:{t['vmaf_mean']:.2f}/{t['vmaf_low']:.2f}/{t['sample_bytes'] / 2**20:.1f}MB"
+    ok = "达标" if t.get("passed") else "未达标"
+    return f"{t['q']} {ok} [" + ", ".join(f"{g['kind']} {g['vmaf_mean']:.2f}/{g['vmaf_low']:.2f}" for g in segs) + "]"
 
 
 def _csv_value(col: str, v: Any) -> Any:

@@ -49,9 +49,10 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "metadata": {"exiftool_copy": True, "map_to_xmp": True, "ffmpeg_metadata_tags": "auto"},
     "logs": {"dir": "logs"},
     "skip_efficient": {"enabled": True, "hevc_bpp": 0.05, "av1_bpp": 0.04},
-    "auto_cq": {"target_mean": 95.0, "target_low": 90.0, "low_percentile": 5, "min_duration_seconds": 120,
-                "range_below": 5, "range_above": 7, "segment_seconds": 4, "max_trials": 4,
-                "vmaf_scale_height": 1080, "vmaf_model": "vmaf_v0.6.1", "final_check": True},
+    "auto_cq": {"target_mean": 93.0, "target_p5": 90.0, "low_percentile": 5, "min_duration_seconds": 0,
+                "range_below": 5, "range_above": 7, "segment_seconds": 4,
+                "vmaf_scale_height": 1080, "vmaf_model": "vmaf_v0.6.1",
+                "eye_check_below": 85.0, "full_check_subsample": 5},
 }
 
 
@@ -97,20 +98,32 @@ def load_presets(path: Optional[Path] = None) -> Dict[str, Any]:
 LOCAL_NAME = "settings.local.json"
 
 
-def load_settings(path: Optional[Path] = None) -> Dict[str, Any]:
-    """Defaults <- settings.json (shared) <- settings.local.json (this computer only, not in git).
+def load_settings(path: Optional[Path] = None, base_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Defaults <- settings.json (shared) <- settings.local.json (this computer only, not in git)
+    <- `path` (--settings), if given. Both base files are in `base_dir` (default: the app folder).
 
-    The local file sits next to settings.json and only needs the keys it changes,
-    e.g. {"tools": {"ffmpeg_dir": "C:/ffmpeg/bin"}}.
+    The local file only needs the keys it changes, e.g. {"tools": {"ffmpeg_dir": "C:/ffmpeg/bin"}}.
+    A --settings file is read last and may also hold only the keys it changes, so this computer's
+    settings (FFmpeg path and so on) still apply under it.
     """
-    path = path or APP_DIR / "settings.json"
+    shared = Path(base_dir or APP_DIR) / "settings.json"
     data = copy.deepcopy(DEFAULT_SETTINGS)
-    if path.exists():
-        data = _deep_merge(data, _read_json(path))
-    local = path.with_name(LOCAL_NAME)
-    if local.exists():
-        data = _deep_merge(data, _read_json(local))
+    for f in (shared, shared.with_name(LOCAL_NAME)):
+        if f.exists():
+            data = _deep_merge(data, _migrate(_read_json(f)))
+    if path is not None and Path(path).resolve() not in (shared.resolve(), shared.with_name(LOCAL_NAME).resolve()):
+        if not Path(path).exists():
+            raise ConfigError(f"找不到设置文件：{path}")
+        data = _deep_merge(data, _migrate(_read_json(Path(path))))
     return data
+
+
+def _migrate(d: Dict[str, Any]) -> Dict[str, Any]:
+    """Renamed keys in older settings files."""
+    ac = d.get("auto_cq")
+    if isinstance(ac, dict) and "target_low" in ac and "target_p5" not in ac:
+        ac["target_p5"] = ac.pop("target_low")
+    return d
 
 
 def update_local_settings(patch: Dict[str, Any], path: Optional[Path] = None) -> Path:

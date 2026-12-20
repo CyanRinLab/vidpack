@@ -118,11 +118,30 @@ class TestSettings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             shared, local = Path(d) / "settings.json", Path(d) / "settings.local.json"
             shared.write_text(json.dumps({"tools": {"ffmpeg_dir": ""}, "naming": {"omit_sdr": True}}), encoding="utf-8")
-            self.assertEqual(load(shared)["tools"]["ffmpeg_dir"], "")
-            local.write_text(json.dumps({"tools": {"ffmpeg_dir": "X:/example/bin"}}), encoding="utf-8")
-            s = load(shared)
+            self.assertEqual(load(base_dir=Path(d))["tools"]["ffmpeg_dir"], "")
+            local.write_text(json.dumps({"tools": {"ffmpeg_dir": "X:/example/bin"},
+                                         "auto_cq": {"target_low": 88}}), encoding="utf-8")
+            s = load(base_dir=Path(d))
             self.assertEqual(s["tools"]["ffmpeg_dir"], "X:/example/bin")
             self.assertTrue(s["naming"]["omit_sdr"])          # untouched keys survive
+            self.assertEqual(s["auto_cq"]["target_p5"], 88)   # renamed key from an older file
+
+    def test_settings_option_layers_on_top_of_local(self):
+        import json
+        from vidpack.core.config import load_settings as load
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "settings.json").write_text(json.dumps({"naming": {"omit_sdr": True}}), encoding="utf-8")
+            (Path(d) / "settings.local.json").write_text(json.dumps({"tools": {"ffmpeg_dir": "X:/ff"}}),
+                                                         encoding="utf-8")
+            extra = Path(d) / "other" / "test.json"
+            extra.parent.mkdir()
+            extra.write_text(json.dumps({"logs": {"dir": "X:/logs"}, "naming": {"omit_sdr": False}}), encoding="utf-8")
+            s = load(extra, base_dir=Path(d))
+            self.assertEqual(s["tools"]["ffmpeg_dir"], "X:/ff")      # this computer's FFmpeg is kept
+            self.assertEqual(s["logs"]["dir"], "X:/logs")
+            self.assertFalse(s["naming"]["omit_sdr"])                # --settings wins
+            with self.assertRaises(Exception):
+                load(Path(d) / "missing.json", base_dir=Path(d))
 
 
 class TestDefaultPaths(unittest.TestCase):
@@ -205,7 +224,7 @@ class TestMenu(unittest.TestCase):
             update_local_settings({"menu": {"codec": "av1"}}, shared)
             data = json.loads(local.read_text(encoding="utf-8"))
             self.assertEqual(data, {"tools": {"ffmpeg_dir": "X:/ff"}, "menu": {"mode": "cpu", "codec": "av1"}})
-            self.assertEqual(load_settings(shared)["menu"]["codec"], "av1")
+            self.assertEqual(load_settings(base_dir=Path(d))["menu"]["codec"], "av1")
 
 
 class TestOptions(unittest.TestCase):
@@ -252,7 +271,7 @@ class TestOptions(unittest.TestCase):
         on = dict(st, auto_cq=True)
         self.assertTrue(options.value_text(q, on, options.context(on, presets)).endswith("（自动寻找时不用）"))
         self.assertEqual([o["key"] for o in options.menu_options("auto", st)], ["auto_cq"])
-        self.assertEqual(len(options.menu_options("auto", on)), 5)
+        self.assertEqual(len(options.menu_options("auto", on)), 6)
         rng = options.BY_KEY["auto_range_rel"]
         cpu = dict(on, mode="cpu")
         self.assertEqual(options.value_text(rng, cpu, options.context(cpu, presets)), "CRF 21～33")
@@ -283,50 +302,106 @@ class TestAutoCQ(unittest.TestCase):
     """Search, sampling and learning logic with simulated VMAF curves (no FFmpeg needed)."""
 
     @staticmethod
-    def curve(slope=0.8, gap=4.0, top=100.0):
-        from vidpack.core.quality import Trial
+    def fake(seg_curves):
+        """measure(q) from made-up VMAF: seg_curves = {kind: (mean at q 24, p5 at q 24, drop per q step)}."""
+        from vidpack.core.quality import SegResult, Trial
         calls = []
 
         def measure(q):
             calls.append(q)
-            mean = top - (q - 20) * slope
-            return Trial(q, mean, mean - gap, size=1000 * (60 - q))
+            segs = [SegResult(k, float(i * 10), m - (q - 24) * d, p - (q - 24) * d, [(i * 10 + 1.0, p - 3)])
+                    for i, (k, (m, p, d)) in enumerate(seg_curves.items())]
+            return Trial(q, sum(x.mean for x in segs) / len(segs), min(x.low for x in segs), segments=segs)
         return measure, calls
 
-    def test_finds_largest_passing_q_within_four_trials(self):
-        from vidpack.core.quality import interp_search
-        measure, calls = self.curve()          # mean >= 95 (and low = mean - 4 >= 90)  <=>  q <= 26.25
-        r = interp_search(measure, 24, 36, 29, 3, 95, 90, max_trials=4)
-        self.assertTrue(r.reached)
-        self.assertEqual(r.q, 26)
-        self.assertLessEqual(len(calls), 4)
-        self.assertEqual(calls, [29, 26, 27])  # start, one step down, interpolated; only a measured value is returned
-        self.assertEqual([t.q for t in r.trials], calls)
+    FIVE = {"均匀1": (99.0, 97.0, 0.8), "均匀2": (99.0, 97.0, 0.8), "均匀3": (99.5, 97.5, 0.8),
+            "最复杂": (98.0, 95.0, 0.8), "最暗": (98.5, 96.0, 0.8)}
 
-    def test_none_passes_uses_range_minimum_and_keeps_best_trial(self):
-        from vidpack.core.quality import interp_search
-        measure, calls = self.curve(top=90)
-        r = interp_search(measure, 24, 36, 29, 3, 95, 90)
-        self.assertFalse(r.reached)
-        self.assertEqual(r.q, 24)
-        self.assertEqual(r.best_trial.q, min(calls))
+    def test_finds_largest_q_every_step_measured(self):
+        from vidpack.core.quality import bisect_search
+        measure, calls = self.fake(self.FIVE)   # 最复杂 decides: p5 95 - 0.8 * (q - 24) >= 90  <=>  q <= 30
+        r = bisect_search(measure, 24, 36, 93, 90)
+        self.assertEqual((r.q, r.reached), (30, True))
+        self.assertEqual(calls, [30, 33, 31])   # middle, then halves; 30 passed and 31 failed: both measured
+        self.assertLessEqual(len(calls), 4)
+        self.assertEqual((r.limit.kind, r.limit_q), ("最复杂", 31))
+        self.assertEqual(r.best_trial.q, 30)
+
+    def test_one_segment_blocks_even_when_the_pool_passes(self):
+        from vidpack.core.quality import Trial, bisect_search
+        curves = dict(self.FIVE, 最暗=(96.0, 91.5, 0.8))   # 最暗: p5 >= 90 only up to q 25
+        measure, calls = self.fake(curves)
+        r = bisect_search(measure, 24, 36, 93, 90)
+        self.assertEqual((r.q, r.reached), (25, True))
+        self.assertEqual(r.limit.kind, "最暗")
+        self.assertLess(r.limit.low, 90)
+        t26 = next(t for t in r.trials if t.q == 26)
+        pooled = Trial(26, t26.mean, sorted(x.low for x in t26.segments)[2])
+        self.assertGreaterEqual(pooled.margin(93, 90), 0)       # averaged together it would have passed
+        self.assertLess(t26.margin(93, 90), 0)                  # per segment it does not
+        self.assertEqual(t26.worst(1)[0][1], min(x.worst[0][1] for x in t26.segments))
+
+    def test_nothing_passes_falls_back_to_24_and_keeps_best_trial(self):
+        from vidpack.core.quality import bisect_search
+        measure, calls = self.fake(dict(self.FIVE, 最复杂=(92.0, 88.0, 0.8)))
+        r = bisect_search(measure, 24, 36, 93, 90)
+        self.assertEqual((r.q, r.reached), (24, False))
+        self.assertIn(24, calls)                                # the bottom of the range was measured
+        self.assertEqual(r.best_trial.q, 24)
+        self.assertEqual((r.limit.kind, r.limit_q), ("最复杂", 24))
         self.assertLessEqual(len(calls), 4)
 
     def test_everything_passes_goes_to_top_of_range(self):
-        from vidpack.core.quality import interp_search
-        measure, calls = self.curve(slope=0.1)
-        r = interp_search(measure, 24, 36, 29, 3, 95, 90)
-        self.assertEqual((r.q, r.reached), (36, True))
+        from vidpack.core.quality import bisect_search
+        measure, calls = self.fake({k: (100.0, 99.0, 0.1) for k in self.FIVE})
+        r = bisect_search(measure, 24, 36, 93, 90)
+        self.assertEqual((r.q, r.reached, r.limit), (36, True, None))
+        self.assertEqual(calls[-1], 36)
         self.assertLessEqual(len(calls), 4)
 
-    def test_segments_spread_out_and_include_the_busiest(self):
-        from vidpack.core.quality import pick_segments, segment_count
+    def test_short_video_uses_the_whole_file_as_one_segment(self):
+        from vidpack.core.quality import bisect_search, plan_segments
+        windows = [(float(s), 100) for s in range(0, 7)]
+        segs = plan_segments(windows, {}, 10.0, 4)
+        self.assertEqual([(g.kind, g.start, g.length) for g in segs], [("整片", 0.0, 10.0)])
+        measure, calls = self.fake({"整片": (99.0, 96.0, 0.8)})
+        r = bisect_search(measure, 24, 36, 93, 90)
+        self.assertEqual((r.q, r.limit.kind), (31, "整片"))
+
+    def test_five_segments_never_overlap(self):
+        from vidpack.core.quality import Look, plan_segments
+        dur = 160.0
+        # busiest at 77 s; dark (luma 30) from 60 to 66 s; black (luma 5) in the first and last seconds
         windows = [(float(s), 100 + (5000 if s == 77 else 0) + s % 7) for s in range(0, 157)]
-        starts = pick_segments(windows, 160.0, segment_count(160.0), 4)
-        self.assertEqual(len(starts), 3)
-        self.assertIn(77.0, starts)
-        self.assertTrue(starts[0] < 53.4 <= starts[1] < 106.7 <= starts[2])
-        self.assertEqual((segment_count(200), segment_count(600), segment_count(3600)), (3, 4, 5))
+        looks = {s: Look(5.0 if s < 3 or s > 157 else 30.0 if 60 <= s <= 66 else 120.0, 10.0, 2.0)
+                 for s in range(161)}
+        segs = plan_segments(windows, looks, dur, 4)
+        kinds = {g.kind: g.start for g in segs}
+        self.assertEqual(set(kinds), {"均匀1", "均匀2", "均匀3", "最复杂", "最暗"})
+        self.assertEqual(kinds["最复杂"], 77.0)
+        self.assertTrue(60 <= kinds["最暗"] <= 63)
+        starts = sorted(kinds.values())
+        self.assertTrue(all(b - a >= 4 for a, b in zip(starts, starts[1:])))
+        self.assertTrue(all(0 <= s <= dur - 4 for s in starts))
+        # the middle uniform segment (78 s) would overlap the busiest one (77 s): it moves on
+        self.assertGreaterEqual(abs(kinds["均匀2"] - 77.0), 4)
+
+    def test_darkest_skips_black_and_edges(self):
+        from vidpack.core.quality import Look, darkest_smooth
+        windows = [(float(s), 100) for s in range(0, 57)]
+        # black opening; dark at 30 s; equally dark at 45 s but busy (detail, motion); constant bitrate
+        looks = {s: Look(2.0 if s < 6 else 40.0 if s in (30, 45) else 110.0,
+                         30.0 if s == 45 else 8.0, 20.0 if s == 45 else 3.0) for s in range(61)}
+        self.assertEqual(darkest_smooth(windows, looks, 60.0, 4, 2.0), 27.0)   # first window that covers 30 s
+
+    def test_hdr_skips_and_short_follows_the_option(self):
+        from vidpack.core.pipeline import quality_plan
+        self.assertEqual(quality_plan(False, True, "HLG", "HLG", 300, 0), "hdr")
+        self.assertEqual(quality_plan(False, True, "DV", "SDR", 300, 0), "hdr")
+        self.assertEqual(quality_plan(False, True, "SDR", "SDR", 5, 0), "auto")      # default 0: every length
+        self.assertEqual(quality_plan(False, True, "SDR", "SDR", 5, 30), "short")
+        self.assertEqual(quality_plan(False, False, "SDR", "SDR", 300, 0), "preset")
+        self.assertEqual(quality_plan(True, True, "SDR", "SDR", 300, 0), "copy")
 
     def test_classes_and_iso(self):
         from vidpack.core.history import class_key, iso_band, read_iso, res_class
@@ -403,10 +478,16 @@ class TestAutoCQ(unittest.TestCase):
         from vidpack.core.config import load_presets
         presets = load_presets()
         st = menu.load_state({})
-        st.update(aq=True, auto_cq=True, target_mean=96.0, target_low=91.0, auto_min_seconds=180.0)
+        st.update(aq=True, auto_cq=True, target_mean=96.0, target_p5=91.0, auto_min_seconds=180.0, full_check=True)
         o = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st, presets)))
-        self.assertEqual((o.aq, o.auto_cq, o.target_mean, o.target_low, o.auto_min_seconds, o.auto_range),
-                         (True, True, 96.0, 91.0, 180.0, (24, 36)))
+        self.assertEqual((o.aq, o.auto_cq, o.target_mean, o.target_p5, o.auto_min_seconds, o.auto_range, o.full_check),
+                         (True, True, 96.0, 91.0, 180.0, (24, 36), True))
+        old = cli.options_from_args(cli.build_parser().parse_args(["--target-low", "88"]))
+        self.assertEqual(old.target_p5, 88.0)          # the old flag still works
+        self.assertEqual(menu.load_state({"menu": {"target_low": 89.0}})["target_p5"], 89.0)
+        default = menu.load_state({})
+        self.assertEqual((default["target_mean"], default["target_p5"], default["auto_min_seconds"],
+                          default["full_check"]), (93.0, 90.0, 0.0, False))
         st.update(mode="cpu", codec="av1")
         o = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st, presets)))
         self.assertEqual(o.auto_range, (33, 45))        # relative range follows the preset (SVT-AV1 CRF 38)

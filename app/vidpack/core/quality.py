@@ -8,6 +8,7 @@ footage and samples cut with -ss line up as long as both sides are decoded the s
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -51,6 +52,7 @@ def has_vmaf_cuda(ffmpeg: str) -> bool:
 @dataclass
 class VmafResult:
     frames: List[float]
+    numbers: List[int] = field(default_factory=list)   # frame number of each score (with n_subsample: 0, 5, 10 ...)
 
     @property
     def mean(self) -> float:
@@ -59,28 +61,37 @@ class VmafResult:
     def low(self, pct: float) -> float:
         return percentile(self.frames, pct)
 
+    def worst(self, n: int = 3) -> List[Tuple[int, float]]:
+        """(frame number, score) of the n lowest frames, lowest first."""
+        nums = self.numbers if len(self.numbers) == len(self.frames) else list(range(len(self.frames)))
+        return sorted(zip(nums, self.frames), key=lambda x: x[1])[:n]
+
 
 def vmaf(ffmpeg: str, dist: Path, ref: Path, workdir: Path, *, ref_args: Sequence[str] = (),
          dist_args: Sequence[str] = (), model: str = DEFAULT_MODEL, threads: int = 0,
-         scale_height: Optional[int] = None, tag: str = "", use_cuda: bool = True, cancel=None) -> VmafResult:
+         scale_height: Optional[int] = None, tag: str = "", use_cuda: bool = True, subsample: int = 1,
+         cancel=None) -> VmafResult:
     """Per-frame VMAF of `dist` against `ref`.
 
     ref_args / dist_args go before each -i (e.g. ["-ss", "12", "-t", "4"] to compare a segment
     of a long source). scale_height: scale both sides down to this height first when they are
     taller (4K -> 1080p: the model is trained at 1080p, and it is ~4x faster).
+    subsample: score only every n-th frame (libvmaf n_subsample); both videos are still decoded whole.
     """
     threads = threads or os.cpu_count() or 4
     log = f"vmaf_{tag or dist.stem}.json"
     scale = f",scale=-2:'min({scale_height},ih)':flags=bicubic" if scale_height else ""
+    sub = f":n_subsample={int(subsample)}" if subsample and subsample > 1 else ""
     inputs = ["-noautorotate", *dist_args, "-i", str(dist), "-noautorotate", *ref_args, "-i", str(ref)]
     graphs = []
     if use_cuda and has_vmaf_cuda(ffmpeg):        # GPU VMAF when the build has it; CPU otherwise
         prep = f"setpts=N/(FRAME_RATE*TB){scale},format=yuv420p,hwupload_cuda"
         graphs.append(f"[0:v]{prep}[d];[1:v]{prep}[r];"
-                      f"[d][r]libvmaf_cuda=log_fmt=json:log_path={log}:shortest=1")
+                      f"[d][r]libvmaf_cuda=log_fmt=json:log_path={log}:shortest=1{sub}")
     prep = f"setpts=N/(FRAME_RATE*TB){scale},format=yuv420p10le"
     graphs.append(f"[0:v]{prep}[d];[1:v]{prep}[r];"
-                  f"[d][r]libvmaf=model=version={model}:log_fmt=json:log_path={log}:n_threads={threads}:shortest=1")
+                  f"[d][r]libvmaf=model=version={model}:log_fmt=json:log_path={log}:n_threads={threads}"
+                  f":shortest=1{sub}")
     r = None
     for graph in graphs:
         cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error"]
@@ -98,7 +109,8 @@ def vmaf(ffmpeg: str, dist: Path, ref: Path, workdir: Path, *, ref_args: Sequenc
         path.unlink()
     except OSError:
         pass
-    return VmafResult([f["metrics"]["vmaf"] for f in data.get("frames", [])])
+    fr = data.get("frames", [])
+    return VmafResult([f["metrics"]["vmaf"] for f in fr], [int(f.get("frameNum", i)) for i, f in enumerate(fr)])
 
 
 # ---------------------------------------------------------------------- searches
@@ -118,105 +130,100 @@ def bisect_max_q(test: Callable[[int], bool], lo: int, hi: int) -> Optional[int]
 
 
 @dataclass
-class Trial:
-    q: int
+class Segment:
+    kind: str                  # 均匀1 / 均匀2 / 均匀3 / 最复杂 / 最暗 / 整片
+    start: float               # seconds into the source
+    length: float              # seconds; for 整片 the whole duration
+
+
+@dataclass
+class SegResult:
+    kind: str
+    start: float
     mean: float
-    low: float                 # the chosen percentile (e.g. 5th) of per-frame VMAF
-    size: int = 0              # bytes of the encoded samples
-    seconds: float = 0.0
+    low: float                 # the chosen percentile (5th) of this segment's frames
+    worst: List[Tuple[float, float]] = field(default_factory=list)   # (source second, score), lowest first
 
     def margin(self, target_mean: float, target_low: float) -> float:
-        """>= 0 means the target is met; the smaller of the two distances to it."""
         return min(self.mean - target_mean, self.low - target_low)
+
+    def short(self, pct: float = 5) -> str:
+        return f"{self.kind} {self.mean:.2f}/{self.low:.2f}"
+
+
+@dataclass
+class Trial:
+    q: int
+    mean: float                # all segments' frames together (for the records); the decision is per segment
+    low: float
+    size: int = 0              # bytes of the encoded samples
+    seconds: float = 0.0
+    segments: List[SegResult] = field(default_factory=list)
+
+    def margin(self, target_mean: float, target_low: float) -> float:
+        """>= 0 means the target is met BY EVERY SEGMENT: the smallest distance to it over all of them."""
+        if self.segments:
+            return min(s.margin(target_mean, target_low) for s in self.segments)
+        return min(self.mean - target_mean, self.low - target_low)
+
+    def limiting(self, target_mean: float, target_low: float) -> Optional[SegResult]:
+        """The segment furthest below (or closest to) the target."""
+        return min(self.segments, key=lambda s: s.margin(target_mean, target_low)) if self.segments else None
+
+    def worst(self, n: int = 3) -> List[Tuple[float, float]]:
+        """(source second, score) of the n lowest frames over all segments."""
+        return sorted((w for s in self.segments for w in s.worst), key=lambda x: x[1])[:n]
 
 
 @dataclass
 class SearchResult:
     q: int                     # quality value to use
     reached: bool              # False: nothing in the range met the target, q = range minimum
-    trials: List[Trial] = field(default_factory=list)
+    trials: List[Trial] = field(default_factory=list)   # in the order they were measured
+    limit: Optional[SegResult] = None   # the segment that kept q from going higher (None: top of the range)
+    limit_q: Optional[int] = None       # the q at which `limit` was measured
+    target_mean: float = 0.0
+    target_low: float = 0.0
 
     @property
     def best_trial(self) -> Optional[Trial]:
-        """The trial that came closest to (or furthest above) the target."""
-        return max(self.trials, key=lambda t: (t.mean, t.low)) if self.trials else None
+        """reached: the chosen trial. Otherwise the trial that came closest to the target."""
+        if not self.trials:
+            return None
+        if self.reached:
+            return next(t for t in self.trials if t.q == self.q)
+        return max(self.trials, key=lambda t: t.margin(self.target_mean, self.target_low))
 
 
-def interp_search(measure: Callable[[int], Trial], lo: int, hi: int, start: int, step: int,
-                  target_mean: float, target_low: float, max_trials: int = 4) -> SearchResult:
-    """Largest q in [lo, hi] that meets the target, in at most `max_trials` measurements.
+def bisect_search(measure: Callable[[int], Trial], lo: int, hi: int,
+                  target_mean: float, target_low: float) -> SearchResult:
+    """Largest q in [lo, hi] whose trial meets the target in every segment.
 
-    1st trial at `start` (e.g. the average best q of similar footage), 2nd one `step` up or
-    down, then linear interpolation of the margin to the target between the closest passing
-    and failing trials. Only a q that was actually measured and passed is ever returned;
-    if none passed, the range minimum is returned with reached=False.
+    Bisection between the highest q known to pass and the lowest q known to fail, starting from the
+    middle of the range, until both neighbours are measured: q passed and q+1 failed (or q is the top
+    of the range, or the bottom of the range failed). Every step is a real encode + VMAF; nothing is
+    interpolated. Assumes quality falls as q rises. 24-36 takes at most 4 trials.
     """
     lo, hi = min(lo, hi), max(lo, hi)
-    step = max(1, step)
     trials: Dict[int, Trial] = {}
-
-    def passed(q):
-        return trials[q].margin(target_mean, target_low) >= 0
-
-    def do(q):
-        trials[q] = measure(q)
-        trials[q].q = q
-
-    do(max(lo, min(hi, start)))
-    while len(trials) < max_trials:
-        ok = [q for q in trials if passed(q)]
-        bad = [q for q in trials if not passed(q)]
-        best = max(ok) if ok else None
-        fail_above = min((q for q in bad if best is None or q > best), default=None)
-        if best is not None and (best == hi or (fail_above is not None and fail_above - best <= 1)):
-            break                                        # bracket closed or top of range reached
-        if best is None and min(bad) == lo:
-            break                                        # even the range minimum fails
-        nxt = _next_q(trials, best, fail_above, lo, hi, step, target_mean, target_low)
-        if nxt is None or nxt in trials:
-            break
-        do(nxt)
-    ok = [q for q in trials if passed(q)]
-    order = list(trials.values())                       # in the order they were measured
-    if ok:
-        return SearchResult(max(ok), True, order)
-    return SearchResult(lo, False, order)
-
-
-def _next_q(trials: Dict[int, Trial], best: Optional[int], fail_above: Optional[int], lo: int, hi: int,
-            step: int, tm: float, tl: float) -> Optional[int]:
-    if best is not None and fail_above is not None:
-        a, b = trials[best], trials[fail_above]          # bracket: interpolate inside it
-        q = _cross(a, b, tm, tl)
-        q = int(q) if q is not None else (best + fail_above) // 2
-        q = max(best + 1, min(fail_above - 1, q))
-        return q
-    if best is not None:                                 # all passing so far: go up
-        if len(trials) == 1:
-            return min(hi, best + step)
-        q = _cross_from_two(trials, tm, tl)
-        q = int(q) if q is not None else best + step
-        return max(best + 1, min(hi, q, best + 2 * step))
-    lowest_fail = min(trials)                            # all failing so far: go down
-    if len(trials) == 1:
-        return max(lo, lowest_fail - step)
-    q = _cross_from_two(trials, tm, tl)
-    q = int(q) if q is not None else lowest_fail - step
-    return min(lowest_fail - 1, max(lo, q, lowest_fail - 2 * step))
-
-
-def _cross(a: Trial, b: Trial, tm: float, tl: float) -> Optional[float]:
-    """q where the margin line through a and b crosses zero."""
-    ma, mb = a.margin(tm, tl), b.margin(tm, tl)
-    if a.q == b.q or ma == mb:
-        return None
-    return a.q + (b.q - a.q) * ma / (ma - mb)
-
-
-def _cross_from_two(trials: Dict[int, Trial], tm: float, tl: float) -> Optional[float]:
-    last = sorted(trials.values(), key=lambda t: t.q)
-    a, b = (last[-2], last[-1]) if last[-1].margin(tm, tl) >= 0 else (last[0], last[1])
-    return _cross(a, b, tm, tl)
+    order: List[Trial] = []
+    good, bad = lo - 1, hi + 1                 # virtual bounds, never measured
+    while bad - good > 1:
+        q = (good + bad) // 2
+        t = measure(q)
+        t.q = q
+        trials[q] = t
+        order.append(t)
+        if t.margin(target_mean, target_low) >= 0:
+            good = q
+        else:
+            bad = q
+    tt = dict(target_mean=target_mean, target_low=target_low)
+    if good >= lo:
+        if good < hi:
+            return SearchResult(good, True, order, trials[good + 1].limiting(target_mean, target_low), good + 1, **tt)
+        return SearchResult(good, True, order, None, None, **tt)
+    return SearchResult(lo, False, order, trials[lo].limiting(target_mean, target_low), lo, **tt)
 
 
 # ---------------------------------------------------------------------- sample segments
@@ -242,23 +249,128 @@ def complexity_windows(ffprobe: str, path: Path, stream_index: int, duration: fl
     return [(float(s), sum(per_sec.get(s + i, 0) for i in range(w))) for s in range(0, last + 1)]
 
 
-def pick_segments(windows: List[Tuple[float, int]], duration: float, count: int, window: float) -> List[float]:
-    """Start times of `count` sample windows: the duration is cut into `count` equal strata and
-    the busiest window of each is taken, so the samples spread over the whole video and the
-    busiest scene of all is always among them."""
-    if not windows:
-        step = max(0.0, duration - window) / max(1, count)
-        return [round(i * step, 3) for i in range(count)]
-    starts: List[float] = []
-    span = max(window, duration) / count
-    for i in range(count):
-        a, b = i * span, (i + 1) * span
-        inside = [w for w in windows if a <= w[0] < b and w[0] + window <= duration + 0.01]
-        if inside:
-            starts.append(max(inside, key=lambda w: w[1])[0])
-    return sorted(set(starts))
+BLACK_LUMA = 24.0        # 8-bit average luma at or below this counts as a black frame (fades, lens cap)
 
 
-def segment_count(duration: float) -> int:
-    """3 samples up to 5 min, 4 up to 15 min, 5 beyond."""
-    return 3 if duration <= 300 else 4 if duration <= 900 else 5
+@dataclass
+class Look:
+    """What one second looks like, from its key frame(s): average luma (8-bit), detail (mean Sobel edge
+    strength) and motion (mean change from the previous key frame)."""
+    luma: float
+    detail: float
+    motion: float
+
+
+def look_per_second(ffmpeg: str, path: Path, stream_index: int, cancel=None) -> Dict[int, Look]:
+    """Look per second, from key frames only, decoded small: cheap even for long files (5 min of 2.7K: ~10 s).
+    Packet sizes cannot tell detail apart in constant-bitrate footage; this can. Empty when it cannot
+    be measured."""
+    import tempfile
+    graph = ("scale=192:-2,format=gray,signalstats,metadata=print:file=look_a.txt,"
+             "sobel,signalstats,metadata=print:file=look_b.txt")
+    with tempfile.TemporaryDirectory(prefix="vidpack_look_") as work:
+        r = run(cancel=cancel, timeout=1800, cwd=work, cmd=[
+            ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-skip_frame", "nokey", "-noautorotate",
+            "-i", str(path), "-map", f"0:{stream_index}", "-vf", graph, "-fps_mode", "passthrough", "-f", "null", "-"])
+        if r.returncode != 0:
+            return {}
+        a, b = (_read_stats(Path(work) / n) for n in ("look_a.txt", "look_b.txt"))
+    per: Dict[int, List[Look]] = {}
+    for t, st in a.items():
+        if t in b:
+            per.setdefault(int(t), []).append(Look(st.get("YAVG", 0.0), b[t].get("YAVG", 0.0), st.get("YDIF", 0.0)))
+    first = min(a) if a else None
+    if first is not None and int(first) in per:          # the first key frame has nothing to differ from
+        per[int(first)][0].motion = per[int(first)][-1].motion if len(per[int(first)]) > 1 else 0.0
+    return {sec: Look(*(sum(getattr(x, f) for x in v) / len(v) for f in ("luma", "detail", "motion")))
+            for sec, v in per.items()}
+
+
+def _read_stats(path: Path) -> Dict[float, Dict[str, float]]:
+    out: Dict[float, Dict[str, float]] = {}
+    cur = None
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.search(r"pts_time:([0-9.]+)", line)
+        if m:
+            cur = out.setdefault(float(m.group(1)), {})
+            continue
+        m = re.match(r"lavfi\.signalstats\.(\w+)=([-0-9.e]+)", line.strip())
+        if m and cur is not None:
+            cur[m.group(1)] = float(m.group(2))
+    return out
+
+
+def _window_look(looks: Dict[int, Look], start: float, window: float) -> List[Look]:
+    """Per-second looks inside [start, start + window); the nearest key frame when there is none inside."""
+    vals = [looks[s] for s in range(int(start), int(math.ceil(start + window))) if s in looks]
+    if vals or not looks:
+        return vals
+    return [looks[min(looks, key=lambda s: abs(s - (start + window / 2)))]]   # long GOP
+
+
+def _ranks(starts: List[float], vals: List[float]) -> Dict[float, float]:
+    """0 (lowest) ... 1 (highest), ties share a rank: robust to outliers and to the scale of the measure."""
+    order = sorted(set(vals))
+    pos = {v: i / (len(order) - 1) if len(order) > 1 else 0.0 for i, v in enumerate(order)}
+    return {s: pos[v] for s, v in zip(starts, vals)}
+
+
+def darkest_smooth(windows: List[Tuple[float, int]], looks: Dict[int, Look], duration: float, window: float,
+                   edge: float) -> Optional[float]:
+    """Start of the darkest window with the least detail and motion: lowest rank(luma) + (rank(detail) +
+    rank(motion)) / 2, skipping the first and last `edge` seconds and any window with a black second in it
+    (fades, lens cap). Without looks: the window with the fewest bytes."""
+    cand = [(s, b) for s, b in windows if s >= edge and s + window <= duration - edge]
+    lk = {s: _window_look(looks, s, window) for s, _ in cand}
+    cand = [(s, b) for s, b in cand if not lk[s] or min(x.luma for x in lk[s]) > BLACK_LUMA]
+    if not cand:
+        return None
+    starts = [s for s, _ in cand]
+    if not all(lk[s] for s in starts):
+        return min(cand, key=lambda c: (c[1], c[0]))[0]
+    avg = {f: [sum(getattr(x, f) for x in lk[s]) / len(lk[s]) for s in starts] for f in ("luma", "detail", "motion")}
+    rl, rd, rm = (_ranks(starts, avg[f]) for f in ("luma", "detail", "motion"))
+    return min(starts, key=lambda s: (rl[s] + (rd[s] + rm[s]) / 2, s))
+
+
+def whole_only(duration: float, window: float, edge: float = 2.0) -> bool:
+    """Too short for 5 separate windows away from the first and last `edge` seconds."""
+    return duration < 5 * window + 2 * edge
+
+
+def plan_segments(windows: List[Tuple[float, int]], looks: Dict[int, Look], duration: float,
+                  window: float, edge: float = 2.0) -> List[Segment]:
+    """The 5 sample segments: the busiest, the darkest and smoothest, and 3 evenly spread (the middle of
+    each third), never overlapping: a segment that would overlap one already placed moves on by one
+    window (backwards from the end when it runs out of room). The busiest and the darkest are placed
+    first, so they keep their exact position. A video too short for 5 separate windows away from the
+    first and last `edge` seconds gets one segment: the whole video."""
+    if whole_only(duration, window, edge):
+        return [Segment("整片", 0.0, duration)]
+    limit = duration - window
+    wanted: List[Tuple[str, Optional[float]]] = []
+    inside = [(s, b) for s, b in windows if s + window <= duration + 0.01]
+    wanted.append(("最复杂", max(inside, key=lambda w: (w[1], -w[0]))[0] if inside else None))
+    wanted.append(("最暗", darkest_smooth(windows, looks, duration, window, edge)))
+    for k in range(3):
+        wanted.append((f"均匀{k + 1}", (k + 0.5) * duration / 3 - window / 2))
+    placed: List[Segment] = []
+
+    def free(s):
+        return 0 <= s <= limit + 1e-6 and all(abs(s - p.start) >= window - 1e-6 for p in placed)
+
+    for kind, s in wanted:
+        if s is None:
+            s = (len(placed) + 0.5) * duration / 5 - window / 2
+        s = max(0.0, min(limit, s))
+        tries = [s + i * window for i in range(int(duration / window) + 2)]
+        tries += [s - i * window for i in range(1, int(duration / window) + 2)]
+        tries += [i * window / 4 for i in range(int(limit * 4 / window) + 1)]     # any free spot at all
+        pos = next((t for t in tries if free(t)), None)
+        if pos is None:
+            return [Segment("整片", 0.0, duration)]
+        placed.append(Segment(kind, round(pos, 3), window))
+    order = {"均匀1": 0, "均匀2": 1, "均匀3": 2, "最复杂": 3, "最暗": 4}
+    return sorted(placed, key=lambda g: order[g.kind])
