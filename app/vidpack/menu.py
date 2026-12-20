@@ -18,25 +18,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import __version__, cli, options
-from .core import backends
-from .core.config import (APP_DIR, ConfigError, default_paths, load_presets, load_settings, logs_dir,
-                          update_local_settings)
-from .core.events import ERROR, WARNING, LogEvent, Reporter
-from .core.history import MIN_CLASS_SAMPLES, History
-from .core.pipeline import BatchRunner, default_output_dir, scan
+from .app import ORIGIN, Session, check_encoders, resolve_dirs  # noqa: F401  (re-exported for tests)
+from .core.config import APP_DIR, ConfigError, load_presets, load_settings, update_local_settings
+from .core.events import ERROR, WARNING, LogEvent
 from .core.tools import ToolNotFound, find_tools
 
 REQUIREMENTS = APP_DIR / "requirements.txt"
 TEST_SECONDS = options.QUICK_TEST_SECONDS
 BACK = "__back__"            # returned by any prompt when Esc is pressed
 CUSTOM = "__custom__"
-ORIGIN = {
-    "quick": "默认设置（快速开始）",
-    "last": "上次的设置（定制里保存的）",
-    "test": f"上次的设置（定制里保存的），每个文件只压前 {options.QUICK_TEST_SECONDS} 秒，固定用预设参数：AQ 和自动寻找不用",
-    "custom": "定制里的当前设置",
-}
-TYPE_LABEL = {"SDR": "SDR", "HDR": "HDR10", "HLG": "HLG", "DV": "杜比视界", "LOG": "LOG"}
 
 
 # ---------------------------------------------------------------------- pure helpers (unit-tested)
@@ -52,18 +42,6 @@ def build_argv(state: Dict[str, Any], presets: Optional[Dict[str, Any]] = None) 
 command_line = options.command_line
 
 
-def resolve_dirs(state: Dict[str, Any], settings: Dict[str, Any]) -> "tuple[Path, Path]":
-    """Where input / output would go, same rules as the engine."""
-    def_in, def_out = default_paths(settings)
-    if state["input"]:
-        in_dir = Path(state["input"])
-        out_dir = Path(state["output"]) if state["output"] else default_output_dir(in_dir, settings)
-    else:
-        in_dir = def_in
-        out_dir = Path(state["output"]) if state["output"] else def_out
-    return in_dir, out_dir
-
-
 def text_width(s: str) -> int:
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
 
@@ -77,25 +55,6 @@ def print_table(heads, rows, indent: str = "  "):
     print(indent + "  ".join(pad(h, ws[i]) for i, h in enumerate(heads)))
     for r in rows:
         print(indent + "  ".join(pad(c, ws[j]) for j, c in enumerate(r)))
-
-
-def check_encoders(tools, presets) -> Dict[tuple, Optional[str]]:
-    """{(mode, codec): None if usable, else the reason}. GPU entries run a 1-second test encode."""
-    out: Dict[tuple, Optional[str]] = {}
-    for codec in ("hevc", "av1"):
-        reasons = []
-        for b in backends.GPU_BACKENDS:
-            if f"{codec}-{b.key}" not in presets["presets"]:
-                reasons.append(f"presets.json 里没有 {codec}-{b.key}")
-                continue
-            err = b.check(tools, codec)
-            if err is None:
-                reasons = []
-                break
-            reasons.append(err)
-        out[("gpu", codec)] = "；".join(reasons) if reasons else None
-        out[("cpu", codec)] = backends.CPU_BACKEND.check(tools, codec)
-    return out
 
 
 # ---------------------------------------------------------------------- prompts
@@ -167,55 +126,38 @@ class Ui:
 
 class Menu:
     def __init__(self, ui: Ui, settings, presets, tools, encoders, save=update_local_settings):
-        self.ui, self.settings, self.presets, self.tools = ui, settings, presets, tools
-        self.encoders = encoders
-        self.notices: List[str] = []           # shown once above the top menu
-        self.state = options.load_state(settings, self.notices)
-        self._save_fn = save
+        self.ui = ui
+        self.s = Session(settings, presets, tools, encoders, save=self._guarded(save))
+        self.settings, self.presets = self.s.settings, self.s.presets
         self.color = ui.interactive
-        before = (self.state["mode"], self.state["codec"])
-        self._fix_codec()
-        if (self.state["mode"], self.state["codec"]) != before:
-            self.notices.append(f"上次的编码方式 / 格式（{'/'.join(before)}）这台电脑用不了，"
-                                f"已改为 {self.state['mode']}/{self.state['codec']}")
-        if self.notices:
-            self.save()
+        self.state, self.notices = self.s.load_state()   # notices: shown once above the top menu
+
+    @staticmethod
+    def _guarded(save):
+        def wrapped(patch):
+            try:
+                save(patch)
+            except (OSError, ConfigError) as e:
+                print(f"（没能保存设置：{e}）")
+        return wrapped
 
     def save(self):
-        try:
-            self._save_fn({"menu": options.remembered(self.state)})
-        except (OSError, ConfigError) as e:
-            print(f"（没能保存设置：{e}）")
+        self.s.save_state(self.state)
 
     def usable(self, mode: str, codec: str) -> bool:
-        return self.encoders.get((mode, codec)) is None
+        return self.s.usable(mode, codec)
 
     def _fix_codec(self, state=None):
-        """Keep mode/codec on something this computer can run."""
-        st = self.state if state is None else state
-        if not self.usable(st["mode"], st["codec"]):
-            for mode, codec in ((st["mode"], "hevc"), (st["mode"], "av1"),
-                                ("gpu", "hevc"), ("cpu", "hevc"), ("cpu", "av1")):
-                if self.usable(mode, codec):
-                    st["mode"], st["codec"] = mode, codec
-                    return
+        self.s.fix_codec(self.state if state is None else state)
 
     def ctx(self, state=None) -> Dict[str, Any]:
-        st = self.state if state is None else state
-        return options.context(st, self.presets, resolve_dirs(st, self.settings))
+        return self.s.context(self.state if state is None else state)
 
     def summary(self, state=None) -> str:
-        st = self.state if state is None else state
-        return options.text(options.SUMMARY, st, self.ctx(st))
+        return self.s.summary(self.state if state is None else state)
 
     def _header(self):
-        in_dir, _ = resolve_dirs(self.state, self.settings)
-        try:
-            n = len(scan(in_dir)) if in_dir.is_dir() else 0
-            found = f"{n} 个视频" if in_dir.is_dir() else "文件夹不存在"
-        except OSError:
-            found = "无法读取"
-        print(f"vidpack {__version__}  ·  输入文件夹里：{found}\n")
+        print(f"vidpack {__version__}  ·  输入文件夹里：{self.s.input_count(self.state)}\n")
 
     # ---- top level
     def run(self) -> int:
@@ -253,12 +195,7 @@ class Menu:
                 self.show_history()
 
     def run_state(self, kind: str) -> Dict[str, Any]:
-        """quick = defaults; last = the remembered choices; test = remembered choices, first 20 s."""
-        if kind == "quick":
-            st = options.defaults(self.settings)
-            self._fix_codec(st)
-            return st
-        return dict(self.state, test_seconds=TEST_SECONDS if kind == "test" else 0)
+        return self.s.run_state(kind, self.state)
 
     # ---- 定制
     def custom(self) -> Optional[str]:
@@ -320,8 +257,7 @@ class Menu:
         pick = self.ui.select("把定制里的所有设置恢复成默认值？",
                               [Choice("恢复默认", value="yes"), Choice("取消", value="no")], default="no")
         if pick == "yes":
-            self.state = options.defaults(self.settings)
-            self._fix_codec()
+            self.state = self.s.defaults()
             self.save()
 
     # ---- one generic editor for every option
@@ -352,14 +288,7 @@ class Menu:
         self.save()
 
     def _disabled(self, opt: Dict[str, Any], value) -> Optional[str]:
-        if opt.get("check") != "encoder":
-            return None
-        if opt["key"] == "mode":
-            if self.usable(value, "hevc") or self.usable(value, "av1"):
-                return None
-            return "不可用：" + (self.encoders.get((value, "hevc")) or "")
-        err = self.encoders.get((self.state["mode"], value))
-        return None if err is None else f"不可用：{err}"
+        return self.s.disabled_reason(opt["key"], value, self.state)
 
     def _ask_custom(self, opt: Dict[str, Any], ctx):
         c, st = opt["custom"], self.state
@@ -392,70 +321,48 @@ class Menu:
                 self.state[key] = str(Path(p).resolve()) if p else ""
                 self.save()
 
-    # ---- statistics and history
+    # ---- statistics and history (tables built by app.Session)
     def show_stats(self):
         self.ui.clear()
-        h = History(logs_dir(self.settings))
-        stats = h.class_stats()
-        print("各类素材统计（来自 logs/vidpack_history.sqlite，测试运行和失败的不算）\n")
-        if not stats:
-            print("  还没有记录。压缩过视频后这里会按类别汇总。")
+        t = self.s.stats_table()
+        print(t["title"] + "\n")
+        if not t["rows"]:
+            print("  " + t["empty"])
         else:
-            heads = ("素材类别（相机 | ISO | 分辨率 | 帧率 | 类型 | 色度）", "预设", "AQ", "文件", "已寻找",
-                     "平均最佳 CQ", "平均压缩率")
-            rows = [(s.class_key, s.preset, "开" if s.aq else "关", str(s.files), str(s.searched),
-                     f"{s.mean_q:.1f} ± {s.std_q:.1f}" if s.mean_q is not None else "—",
-                     f"{s.mean_ratio:.0%}" if s.mean_ratio else "—") for s in stats]
-            print_table(heads, rows)
-            ready = [s for s in h.class_merged() if s.searched >= MIN_CLASS_SAMPLES and s.mean_q is not None]
+            print_table(t["heads"], t["rows"])
             print()
-            if ready:
-                print("建议（按素材类别合并 AQ 开 / 关计算；只是建议，不会自动修改 presets.json）：")
-                for s in ready:
-                    print(f"  {s.class_key} / {s.preset}：自动寻找过 {s.searched} 个，平均最佳 {s.mean_q:.1f}。"
-                          f"自动寻找会从 {round(s.mean_q)} 开始试；这类素材很多的话，可以考虑把预设改成 {round(s.mean_q)}")
+            if t["suggestions"]:
+                print(t["suggestions_title"])
+                for line in t["suggestions"]:
+                    print("  " + line)
             else:
-                print(f"某一类素材自动寻找过 {MIN_CLASS_SAMPLES} 个以上视频后（AQ 开 / 关合并计算），"
-                      "会用它的平均最佳 CQ 作为起点，并在这里给出建议。")
+                print(t["no_suggestions"])
         self.ui.select("", [self.ui.q.Choice("返回", value="back")])
 
     def show_history(self, limit: int = 30):
         self.ui.clear()
-        h = History(logs_dir(self.settings))
-        rows = h.rows()[-limit:][::-1]
-        print(f"处理记录（最近 {limit} 条，最新的在上面；完整记录：{h.csv_path}）\n")
-        if not rows:
-            print("  还没有记录。")
+        t = self.s.history_table(limit)
+        print(f"{t['title']}；完整记录：{t['csv']}\n")
+        if t["rows"]:
+            print_table(t["heads"], t["rows"])
         else:
-            heads = ("处理时间", "原文件", "输出文件", "质量", "压缩率", "状态")
-            src = {"auto": "自动", "preset": "预设", "short": "预设，短", "hdr": "预设，HDR", "copy": "复制"}
-            table = []
-            for r in rows:
-                q = "—" if r.get("q_source") == "copy" else f"{r.get('final_q')}（{src.get(r.get('q_source'), r.get('q_source') or '')}）"
-                table.append((str(r.get("processed_at") or "")[:16], r.get("source") or "", r.get("output") or "",
-                              q, f"{r['ratio']:.0%}" if r.get("ratio") else "—",
-                              (r.get("status") or "") + ("（测试）" if r.get("test_seconds") else "")))
-            print_table(heads, table)
+            print("  " + t["empty"])
         self.ui.select("", [self.ui.q.Choice("返回", value="back")])
 
     # ---- preview -> run -> after
     def start(self, state=None, origin: str = "") -> Optional[str]:
         state = self.state if state is None else state
-        argv = build_argv(state, self.presets)
-        args = cli.build_parser().parse_args(argv)
-        opts = cli.options_from_args(args)
-        runner = BatchRunner(opts, self.settings, self.presets, self.tools, Reporter())
         self.ui.clear()
         print("正在读取视频信息……", flush=True)
         try:
-            plan = runner.plan()
+            prep = self.s.prepare(state, origin)
         except (FileNotFoundError, ValueError, RuntimeError, ConfigError) as e:
             print(self._c(ERROR, f"\n{e}"))
             self.ui.select("", [self.ui.q.Choice("返回主菜单", value="back")])
             return None
         self.ui.clear()
-        self.show_preview(plan, argv, runner, state, origin)
-        n = len(plan.to_encode)
+        self.show_preview(prep.preview)
+        n = prep.preview["to_encode"]
         Choice = self.ui.q.Choice
         choices = ([Choice(f"▶ 开始压缩（{n} 个文件）", value="go")] if n else []) + \
                   [Choice("返回主菜单", value="back")]
@@ -464,17 +371,16 @@ class Menu:
             return None
 
         renderer = cli.ConsoleRenderer(color=self.color)
-        runner.rep.subscribe(renderer)
         print()
         try:
-            summary = runner.run(plan)
+            summary = self.s.run(prep, renderer)
         except KeyboardInterrupt:
             renderer(LogEvent(WARNING, "已停止。未完成的文件已删除，下次从这里继续。"))
             summary = None
         except (FileNotFoundError, ValueError, RuntimeError, ConfigError, OSError) as e:
             renderer(LogEvent(ERROR, str(e)))
             summary = None
-        out_dir = summary.output_dir if summary else plan.out_dir
+        out_dir = summary.output_dir if summary else prep.plan.out_dir
         return self.after(out_dir)
 
     def after(self, out_dir: Path) -> Optional[str]:
@@ -492,36 +398,22 @@ class Menu:
     def _c(self, level: str, text: str) -> str:
         return f"{cli.COLORS.get(level, '')}{text}{cli.RESET}" if self.color else text
 
-    def show_preview(self, plan, argv: List[str], runner=None, state=None, origin: str = ""):
-        state = self.state if state is None else state
-        todo, skipped, failed = plan.to_encode, plan.skipped, plan.failed
+    def show_preview(self, pv: Dict[str, Any]):
+        """Print the preview data built by app.Session.preview."""
         print("预览（还没有开始压缩）\n")
-        if origin:
-            print(f"  设置  {origin}")
-        print(f"  输入  {plan.in_dir}")
-        print(f"  输出  {plan.out_dir}")
-        extra = f"   测试模式：只压前 {state['test_seconds']} 秒（预设参数）" if state["test_seconds"] else ""
-        if runner is not None and runner.auto_on:
-            c = runner.auto_cfg
-            qdesc = (f"自动寻找 {runner.q_word}：VMAF 平均 ≥ {c['target_mean']:g}，第{c['pct']:g}百分位 ≥ "
-                     f"{c['target_low']:g}，≥ {c['min_seconds'] / 60:g} 分钟，范围 {c['lo']}～{c['hi']}")
-        else:
-            ctx = self.ctx(state)
-            qdesc = f"基准 {ctx['q_word']} {ctx['base']}，偏移 {ctx['offset']:+d} → 实际 {ctx['q_word']} {ctx['actual']}"
-        aq = "   AQ 开" if runner is not None and runner.aq_applied else ""
-        eff = options.effective(state)
-        ectx = self.ctx(eff)
-        print(f"  编码  {plan.backend_label} / {plan.preset_key}   {qdesc}{aq}{extra}")
-        print(f"  处理  压完更大时{ectx['larger_short']}，源已高效时{ectx['efficient_short']}")
-        print(f"  视频  共 {plan.total} 个：要压 {len(todo)} 个，跳过 {len(skipped)} 个"
-              + (f"，无法读取 {len(failed)} 个" if failed else ""))
-        for ev in plan.messages:
-            print("  " + self._c(ev.level, ev.message))
-        if todo:
-            rows = [(it.rel, it.out_rel, TYPE_LABEL.get(it.cls.type, it.cls.type),
-                     runner.enc_name if runner is not None else it.encoder_label,
-                     runner.describe_q(it) if runner is not None else "") for it in todo]
-            heads = ("原文件", "新文件名", "类型", "编码器", "质量")
+        if pv["origin"]:
+            print(f"  设置  {pv['origin']}")
+        print(f"  输入  {pv['in_dir']}")
+        print(f"  输出  {pv['out_dir']}")
+        extra = ("   AQ 开" if pv["aq"] else "") + (f"   {pv['test']}" if pv["test"] else "")
+        print(f"  编码  {pv['encoder']}   {pv['quality']}{extra}")
+        print(f"  处理  {pv['handling']}")
+        print(f"  视频  共 {pv['total']} 个：要压 {pv['to_encode']} 个，跳过 {pv['skipped_count']} 个"
+              + (f"，无法读取 {pv['failed_count']} 个" if pv["failed_count"] else ""))
+        for m in pv["messages"]:
+            print("  " + self._c(m["level"], m["text"]))
+        rows, heads = pv["rows"], pv["heads"]
+        if rows:
             ws = [max(text_width(h), *(text_width(r[i]) for r in rows)) for i, h in enumerate(heads)]
             try:
                 cols = os.get_terminal_size().columns
@@ -535,12 +427,12 @@ class Menu:
             else:
                 for i, r in enumerate(rows, 1):
                     print(f"{i:>2} {r[0]}\n     → {r[1]}   {r[2]}   {r[3]}   {r[4]}")
-        if skipped:
-            print("\n  跳过（之前已完成）：" + "、".join(it.rel for it in skipped[:8])
-                  + (f" 等 {len(skipped)} 个" if len(skipped) > 8 else ""))
-        for it in failed:
-            print("  " + self._c(ERROR, f"无法读取：{it.rel}（{'；'.join(it.result.notes)}）"))
-        print("\n  等效命令（在 app 文件夹里）：" + command_line(argv) + "\n")
+        sk = pv["skipped"]
+        if sk:
+            print("\n  跳过（之前已完成）：" + "、".join(sk[:8]) + (f" 等 {len(sk)} 个" if len(sk) > 8 else ""))
+        for f in pv["failed"]:
+            print("  " + self._c(ERROR, f"无法读取：{f['rel']}（{f['reason']}）"))
+        print("\n  等效命令（在 app 文件夹里）：" + pv["command"] + "\n")
 
 
 def wait_for_key():

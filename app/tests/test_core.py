@@ -166,16 +166,33 @@ class TestMenu(unittest.TestCase):
                                     "质量：保存的值 9 无效，已恢复默认（+0）"])
 
     def test_unavailable_codec_is_avoided(self):
-        from vidpack import menu
+        from vidpack.app import Session
         enc = {("gpu", "hevc"): None, ("gpu", "av1"): "needs RTX 40", ("cpu", "hevc"): None, ("cpu", "av1"): None}
-        m = menu.Menu.__new__(menu.Menu)
-        m.encoders, m.state = enc, {"mode": "gpu", "codec": "av1"}
-        m._fix_codec()
-        self.assertEqual(m.state, {"mode": "gpu", "codec": "hevc"})
-        m.encoders = {**enc, ("gpu", "hevc"): "no NVIDIA GPU"}
-        m.state = {"mode": "gpu", "codec": "hevc"}
-        m._fix_codec()
-        self.assertEqual(m.state, {"mode": "cpu", "codec": "hevc"})
+        s = Session({}, {"presets": {}}, tools=object(), encoders=enc, save=lambda p: None)
+        st = {"mode": "gpu", "codec": "av1"}
+        self.assertTrue(s.fix_codec(st))
+        self.assertEqual(st, {"mode": "gpu", "codec": "hevc"})
+        s._encoders = {**enc, ("gpu", "hevc"): "no NVIDIA GPU"}
+        st = {"mode": "gpu", "codec": "hevc"}
+        s.fix_codec(st)
+        self.assertEqual(st, {"mode": "cpu", "codec": "hevc"})
+        self.assertEqual(s.disabled_reason("codec", "av1", {"mode": "gpu"}), "不可用：needs RTX 40")
+        self.assertIsNone(s.disabled_reason("aq", True, {"mode": "gpu"}))
+
+    def test_schema_for_gui_is_json(self):
+        import json
+        from vidpack.app import Session
+        from vidpack.core.config import load_presets
+        enc = {(m, c): None for m in ("gpu", "cpu") for c in ("hevc", "av1")}
+        s = Session({}, load_presets(), tools=object(), encoders=enc, save=lambda p: None)
+        st = dict(s.defaults(), auto_cq=True)
+        sch = json.loads(json.dumps(s.schema(st)))
+        self.assertEqual([g["key"] for g in sch["groups"]], ["encode", "quality", "auto", "advanced"])
+        auto = next(g for g in sch["groups"] if g["key"] == "auto")
+        self.assertTrue(all(o["visible"] for o in auto["options"]))
+        rng = next(o for o in auto["options"] if o["key"] == "auto_range_rel")
+        self.assertEqual(rng["choices"][0]["label"], "CQ 24～36")
+        self.assertEqual([a["key"] for a in sch["actions"]], ["quick", "last", "test", "custom", "stats", "history"])
 
     def test_saving_keeps_other_local_keys(self):
         import json
@@ -422,7 +439,3 @@ class TestManifest(unittest.TestCase):
             m.record("b.mov", 1, 1, "b.mp4", DISCARDED_LARGER, "k")
             self.assertIsNotNone(m.is_done("b.mov", 1, 1, Path(d)))
             self.assertIn("b.mp4", list(m.reserved_outputs()))
-
-
-if __name__ == "__main__":
-    unittest.main()

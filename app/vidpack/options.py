@@ -249,7 +249,7 @@ def default_of(opt: Dict[str, Any], settings: Dict[str, Any]):
         if v is None:
             return d
         cand = opt.get("default_map", {}).get(str(v), v)
-    cand = _coerce(opt, cand)
+    cand = coerce(opt, cand)
     return cand if valid(opt, cand) else d
 
 
@@ -272,7 +272,8 @@ def valid(opt: Dict[str, Any], v: Any) -> bool:
     return False
 
 
-def _coerce(opt: Dict[str, Any], v: Any) -> Any:
+def coerce(opt: Dict[str, Any], v: Any) -> Any:
+    """Bring a value from JSON / the menu to the option's type (int vs float, sorted pair)."""
     if opt["type"] == "number" and isinstance(v, (int, float)) and not isinstance(v, bool):
         return int(v) if opt.get("int") else float(v)
     if opt["type"] == "qrange" and isinstance(v, (list, tuple)) and len(v) == 2:
@@ -295,7 +296,7 @@ def load_state(settings: Dict[str, Any], problems: Optional[List[str]] = None) -
     saved = settings.get("menu", {}) or {}
     for o in OPTIONS:
         if o.get("remember", True) and o["key"] in saved:
-            v = _coerce(o, saved[o["key"]])
+            v = coerce(o, saved[o["key"]])
             if valid(o, v):
                 state[o["key"]] = v
             elif problems is not None:
