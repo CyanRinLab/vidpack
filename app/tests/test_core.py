@@ -206,12 +206,14 @@ class TestMenu(unittest.TestCase):
         s = Session({}, load_presets(), tools=object(), encoders=enc, save=lambda p: None)
         st = dict(s.defaults(), auto_cq=True)
         sch = json.loads(json.dumps(s.schema(st)))
-        self.assertEqual([g["key"] for g in sch["groups"]], ["encode", "quality", "auto", "advanced"])
+        self.assertEqual([g["key"] for g in sch["groups"]], ["encode", "quality", "auto", "advanced", "predict"])
+        page = sch["groups"][-1]                                   # its own page, switches visible there
+        self.assertTrue(page["own_page"] and all(o["visible"] for o in page["options"]))
         auto = next(g for g in sch["groups"] if g["key"] == "auto")
         self.assertTrue(all(o["visible"] for o in auto["options"]))
         rng = next(o for o in auto["options"] if o["key"] == "auto_range_rel")
         self.assertEqual(rng["choices"][0]["label"], "CQ 24～36")
-        self.assertEqual([a["key"] for a in sch["actions"]], ["quick", "last", "test", "custom", "stats", "history"])
+        self.assertEqual([a["key"] for a in sch["actions"]], ["quick", "last", "test", "predict", "custom", "stats", "history"])
 
     def test_saving_keeps_other_local_keys(self):
         import json

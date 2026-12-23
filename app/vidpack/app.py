@@ -17,8 +17,9 @@ from .core import backends
 from .core.config import (default_paths, load_presets, load_settings, logs_dir,
                           update_local_settings)
 from .core.events import CancelToken, Event, Reporter
-from .core.history import MIN_CLASS_SAMPLES, History
+from .core.history import MIN_CLASS_SAMPLES, REC_ENCODE, REC_PREDICT, History
 from .core.pipeline import BatchRunner, Plan, default_output_dir, scan
+from .core.predict import make_runner
 from .core.tools import find_tools
 
 TYPE_LABEL = {"SDR": "SDR", "HDR": "HDR10", "HLG": "HLG", "DV": "杜比视界", "LOG": "LOG"}
@@ -30,6 +31,7 @@ ORIGIN = {
     "test": f"上次的设置（定制里保存的），每个文件只压前 {options.QUICK_TEST_SECONDS} 秒，"
             "固定用预设参数：AQ 和自动寻找不用",
     "custom": "定制里的当前设置",
+    "predict": "画质目标、搜索范围和整片校验用定制里保存的设置；总是自动寻找",
 }
 
 # Top-level actions, shared by the menu and the GUI navigation.
@@ -38,12 +40,19 @@ ACTIONS = [
     {"key": "last", "label": "按上次设置开始", "help": "{summary}", "start": True},
     {"key": "test", "label": "快速测试",
      "help": f"按上次设置，每个文件只压前 {options.QUICK_TEST_SECONDS} 秒，固定用预设参数", "start": True},
+    {"key": "predict", "label": "预测 CQ（不压缩）", "help": "只找出每个视频该用的 CQ，估算压完多大", "start": True},
     {"key": "custom", "label": "定制", "help": "编码、质量、AQ、自动寻找 CQ、高级"},
     {"key": "stats", "label": "素材统计", "help": "按素材类别统计最佳 CQ 和压缩率"},
     {"key": "history", "label": "处理记录", "help": "最近处理过的文件"},
 ]
 
-Q_SOURCE = {"auto": "自动", "preset": "预设", "short": "预设，短", "hdr": "预设，HDR", "copy": "复制"}
+Q_SOURCE = {"auto": "自动", "preset": "预设", "short": "预设，短", "hdr": "预设，HDR", "copy": "复制",
+            "auto_not_reached": "未达标", "auto_failed": "寻找失败，预设", "predicted": "用预测结果",
+            "predicted_not_reached": "用预测结果，未达标"}
+
+# Filters of the history page.
+HISTORY_KINDS = [{"key": "all", "label": "全部"}, {"key": REC_ENCODE, "label": "压缩"},
+                 {"key": REC_PREDICT, "label": "预测"}]
 
 
 def check_encoders(tools, presets) -> Dict[tuple, Optional[str]]:
@@ -149,9 +158,12 @@ class Session:
         self._save_fn({"menu": options.remembered(state)})
 
     def run_state(self, kind: str, state: Dict[str, Any]) -> Dict[str, Any]:
-        """quick = defaults; last / custom = the given (remembered) state; test = it, first 20 s."""
+        """quick = defaults; last / custom = the given (remembered) state; test = it, first 20 s;
+        predict = it, only predicting (always with the automatic search)."""
         if kind == "quick":
             return self.defaults()
+        if kind == "predict":
+            return dict(state, predict_only=True, auto_cq=True, test_seconds=0)
         return dict(state, test_seconds=options.QUICK_TEST_SECONDS if kind == "test" else 0)
 
     # ---------------------------------------------------------------- texts
@@ -177,11 +189,12 @@ class Session:
         groups = []
         for g in options.GROUPS:
             items = []
+            gstate = self.run_state("predict", state) if g["key"] == "predict" else state
             for o in options.OPTIONS:
                 if o.get("group") != g["key"] or not o.get("menu", True):
                     continue
                 item = {"key": o["key"], "label": o["label"], "type": o["type"],
-                        "visible": options.applies(o, state), "value": state[o["key"]],
+                        "visible": options.applies(o, gstate), "value": state[o["key"]],
                         "text": options.value_text(o, state, ctx),
                         "help": options.text(o.get("help", ""), state, ctx)}
                 if o["type"] != "dir":
@@ -194,6 +207,7 @@ class Session:
                     item["must_exist"] = o.get("must_exist", True)
                 items.append(item)
             groups.append({"key": g["key"], "label": g["label"], "submenu": bool(g.get("submenu")),
+                           "own_page": bool(g.get("own_page")),
                            "summary": options.text(g.get("summary", ""), state, ctx),
                            "help": options.text(g.get("help", ""), state, ctx), "options": items})
         return {"summary": self.summary(state), "groups": groups, "q_word": ctx["q_word"],
@@ -206,7 +220,7 @@ class Session:
         argv = options.to_argv(state, self.presets)
         opts = cli.options_from_args(cli.build_parser().parse_args(argv))
         cancel = CancelToken()
-        runner = BatchRunner(opts, self.settings, self.presets, self.tools, Reporter(), cancel)
+        runner = make_runner(opts, self.settings, self.presets, self.tools, Reporter(), cancel)
         plan = runner.plan()
         return Prepared(state, argv, runner, plan, self.preview(plan, runner, state, argv, origin), cancel)
 
@@ -229,17 +243,26 @@ class Session:
             qdesc = f"基准 {ctx['q_word']} {ctx['base']}，偏移 {ctx['offset']:+d} → 实际 {ctx['q_word']} {ctx['actual']}"
         test = f"测试模式：只压前 {state['test_seconds']} 秒（预设参数）" if state.get("test_seconds") else ""
         ectx = self.context(options.effective(state))
+        predict = runner.opt.predict_only
+        if predict:
+            heads = ["原文件", "类型", "编码器", "预测方式"]
+            rows = [[it.rel, TYPE_LABEL.get(it.cls.type, it.cls.type), runner.enc_name, runner.describe_q(it)]
+                    for it in todo]
+        else:
+            heads = ["原文件", "新文件名", "类型", "编码器", "质量"]
+            rows = [[it.rel, it.out_rel, TYPE_LABEL.get(it.cls.type, it.cls.type), runner.enc_name,
+                     runner.describe_q(it)] for it in todo]
         return {
+            "predict": predict,
             "origin": origin,
-            "in_dir": str(plan.in_dir), "out_dir": str(plan.out_dir),
+            "in_dir": str(plan.in_dir),
+            "out_dir": "不生成压缩文件；汇总表存到 logs/predictions/" if predict else str(plan.out_dir),
             "encoder": f"{plan.backend_label} / {plan.preset_key}",
             "quality": qdesc, "aq": bool(runner.aq_applied), "test": test,
             "handling": f"压完更大时{ectx['larger_short']}，源已高效时{ectx['efficient_short']}",
             "total": plan.total, "to_encode": len(todo), "skipped_count": len(skipped), "failed_count": len(failed),
             "messages": [{"level": ev.level, "text": ev.message} for ev in plan.messages],
-            "heads": ["原文件", "新文件名", "类型", "编码器", "质量"],
-            "rows": [[it.rel, it.out_rel, TYPE_LABEL.get(it.cls.type, it.cls.type), runner.enc_name,
-                      runner.describe_q(it)] for it in todo],
+            "heads": heads, "rows": rows,
             "skipped": [it.rel for it in skipped],
             "failed": [{"rel": it.rel, "reason": "；".join(it.result.notes)} for it in failed],
             "command": options.command_line(argv),
@@ -271,15 +294,23 @@ class Session:
                               "会用它的平均最佳 CQ 作为起点，并在这里给出建议。",
         }
 
-    def history_table(self, limit: int = 30) -> Dict[str, Any]:
+    def history_table(self, limit: int = 30, kind: str = "all") -> Dict[str, Any]:
+        """The latest records; kind: a key of HISTORY_KINDS."""
         h = self.history()
         rows = []
-        for r in h.rows()[-limit:][::-1]:
+        picked = [r for r in h.rows() if kind == "all" or (r.get("record_type") or REC_ENCODE) == kind]
+        for r in picked[-limit:][::-1]:
+            predicted = r.get("record_type") == REC_PREDICT
             q = "—" if r.get("q_source") == "copy" else \
                 f"{r.get('final_q')}（{Q_SOURCE.get(r.get('q_source'), r.get('q_source') or '')}）"
-            rows.append([str(r.get("processed_at") or "")[:16].replace("T", " "), r.get("source") or "",
-                         r.get("output") or "", q, f"{r['ratio']:.0%}" if r.get("ratio") else "—",
+            ratio = f"{r['ratio']:.0%}" if r.get("ratio") else "—"
+            if predicted and r.get("est_bytes") and r.get("src_bytes"):
+                ratio = f"约 {r['est_bytes'] / r['src_bytes']:.0%}"
+            rows.append([str(r.get("processed_at") or "")[:16].replace("T", " "),
+                         f"{REC_PREDICT}（{r.get('predict_mode')}）" if predicted else REC_ENCODE,
+                         r.get("source") or "", r.get("output") or "—", q, ratio,
                          (r.get("status") or "") + ("（测试）" if r.get("test_seconds") else "")])
-        return {"title": f"处理记录（最近 {limit} 条，最新的在上面）", "csv": str(h.csv_path),
-                "heads": ["处理时间", "原文件", "输出文件", "质量", "压缩率", "状态"], "rows": rows,
-                "empty": "还没有记录。"}
+        label = next((k["label"] for k in HISTORY_KINDS if k["key"] == kind), kind)
+        return {"title": f"处理记录（{label}，最近 {limit} 条，最新的在上面）", "csv": str(h.csv_path),
+                "heads": ["处理时间", "记录类型", "原文件", "输出文件", "质量", "压缩率", "状态"], "rows": rows,
+                "kinds": HISTORY_KINDS, "kind": kind, "empty": "还没有记录。"}

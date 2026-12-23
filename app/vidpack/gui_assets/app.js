@@ -56,7 +56,7 @@ function fmtTime(sec) {
 // ------------------------------------------------------------------ messages from Python
 const handlers = {
   toast: d => toast(d.text, d.level),
-  view: d => { vp.data = d; if (["home", "custom"].includes(vp.page)) show(vp.page); else renderNav(); },
+  view: d => { vp.data = d; if (["home", "custom", "predict"].includes(vp.page)) show(vp.page); else renderNav(); },
   file: d => runFile(d),
   progress: d => runProgress(d),
   log: d => runLog(d.text, d.level),
@@ -81,7 +81,7 @@ function renderNav() {
     h("button", { class: "nav-item" + (vp.page === n.key ? " active" : ""), disabled: running,
                   onclick: () => show(n.key) }, n.label));
   if (vp.run) items.unshift(h("button", { class: "nav-item" + (vp.page === "run" ? " active" : ""),
-                                          onclick: () => show("run") }, running ? "● 正在压缩" : "上次运行结果"));
+                                          onclick: () => show("run") }, running ? `● 正在${vp.run.pv.predict ? "预测" : "压缩"}` : "上次运行结果"));
   document.getElementById("nav-items").replaceChildren(...items);
   const d = vp.data;
   document.getElementById("nav-foot").replaceChildren(
@@ -92,7 +92,7 @@ function show(page, arg) {
   vp.page = page;
   renderNav();
   ({ home: renderHome, custom: renderCustom, stats: renderStats, history: renderHistory,
-     run: renderRun, preview: () => renderPreview(arg) })[page]();
+     predict: renderPredict, run: renderRun, preview: () => renderPreview(arg) })[page]();
 }
 
 // ------------------------------------------------------------------ option lookup
@@ -133,6 +133,10 @@ function renderHome() {
     h("p", { class: "sub", text: "选一种方式，先看预览，确认后才会开始压缩。原文件绝不修改。" }),
     ...vp.notices.map(n => h("div", { class: "notice warning", text: "注意：" + n })),
     h("div", { class: "starts" }, start("quick", true), start("last"), start("test")),
+    h("div", { class: "card" }, h("div", { class: "row" },
+      h("div", {}, h("h2", { text: act("predict").label }), h("span", { class: "muted", text: act("predict").help })),
+      h("div", { class: "spacer" }),
+      h("button", { class: "btn", onclick: () => show("predict") }, "预测 CQ…"))),
     foldersCard(),
     h("div", { class: "card" }, h("h2", { text: "上次的设置" }),
       h("div", { class: "row" }, h("span", { class: "summary", text: s.summary }), h("div", { class: "spacer" }),
@@ -191,7 +195,7 @@ function optionRow(o) {
 
 function renderCustom() {
   const s = vp.data.schema;
-  const cards = s.groups.map(g => {
+  const cards = s.groups.filter(g => !g.own_page).map(g => {
     const opts = g.options.filter(o => o.visible);
     return h("div", { class: "card" },
       h("h2", { text: g.label }),
@@ -202,6 +206,7 @@ function renderCustom() {
     h("div", { class: "row" },
       h("div", {}, h("h1", { text: "定制" }), h("p", { class: "sub", text: "改动会自动保存，下次“按上次设置开始”就用这些设置。" })),
       h("div", { class: "spacer" }),
+      h("button", { class: "btn big", onclick: () => show("predict") }, "预测 CQ"),
       h("button", { class: "btn primary big", onclick: () => prepare("custom") }, "▶ 开始压缩")),
     h("div", { class: "card" }, h("div", { class: "row" }, h("span", { class: "muted", text: "当前" }),
       h("span", { class: "summary", text: s.summary }))),
@@ -212,12 +217,24 @@ function renderCustom() {
         const r = await call("reset"); if (r) { vp.data = r; show("custom"); toast("已恢复默认", "success"); } } }, "恢复默认")));
 }
 
+// ------------------------------------------------------------------ prediction (find the CQ, compress nothing)
+function renderPredict() {
+  const g = vp.data.schema.groups.find(x => x.key === "predict");
+  setMain(
+    h("div", { class: "row" },
+      h("div", {}, h("h1", { text: g.label }), h("p", { class: "sub", text: g.help })),
+      h("div", { class: "spacer" }),
+      h("button", { class: "btn primary big", onclick: () => prepare("predict") }, "▶ 开始预测")),
+    h("div", { class: "card" }, h("h2", { text: "文件夹" }), h("div", { class: "folders" }, folderRow("input"))),
+    h("div", { class: "card" }, h("h2", { text: "选项" }), g.options.filter(o => o.visible).map(optionRow)));
+}
+
 // ------------------------------------------------------------------ preview
 async function prepare(kind) {
   setMain(h("div", { class: "loading" }, h("div", { class: "spinner" }), h("div", { text: "正在读取视频信息……" })));
   const pv = await call("prepare", kind);
-  if (!pv) { show(kind === "custom" ? "custom" : "home"); return; }
-  vp.backTo = kind === "custom" ? "custom" : "home";
+  vp.backTo = ["custom", "predict"].includes(kind) ? kind : "home";
+  if (!pv) { show(vp.backTo); return; }
   show("preview", pv);
 }
 
@@ -228,21 +245,21 @@ function table(heads, rows) {
 
 function renderPreview(pv) {
   const kv = (k, v) => [h("div", { class: "k", text: k }), h("div", { text: v })];
-  const n = pv.to_encode;
+  const n = pv.to_encode, verb = pv.predict ? "预测" : "压缩";
   setMain(
     h("div", { class: "row" },
-      h("div", {}, h("h1", { text: "预览" }), h("p", { class: "sub", text: "还没有开始压缩。" })),
+      h("div", {}, h("h1", { text: "预览" }), h("p", { class: "sub", text: `还没有开始${verb}。` })),
       h("div", { class: "spacer" }),
       h("button", { class: "btn", onclick: () => show(vp.backTo) }, "返回"),
-      n ? h("button", { class: "btn primary big", onclick: () => startRun(pv) }, `▶ 开始压缩（${n} 个文件）`) : null),
+      n ? h("button", { class: "btn primary big", onclick: () => startRun(pv) }, `▶ 开始${verb}（${n} 个文件）`) : null),
     h("div", { class: "card" }, h("div", { class: "kv" },
       pv.origin ? kv("设置", pv.origin) : null,
       kv("输入", pv.in_dir), kv("输出", pv.out_dir),
       kv("编码", `${pv.encoder}　${pv.quality}${pv.aq ? "　AQ 开" : ""}${pv.test ? "　" + pv.test : ""}`),
-      kv("处理", pv.handling),
-      kv("视频", `共 ${pv.total} 个：要压 ${n} 个，跳过 ${pv.skipped_count} 个` + (pv.failed_count ? `，无法读取 ${pv.failed_count} 个` : "")))),
+      pv.predict ? null : kv("处理", pv.handling),
+      kv("视频", (pv.predict ? `共 ${pv.total} 个` : `共 ${pv.total} 个：要压 ${n} 个，跳过 ${pv.skipped_count} 个`) + (pv.failed_count ? `，无法读取 ${pv.failed_count} 个` : "")))),
     pv.messages.map(m => h("div", { class: `notice ${m.level === "error" ? "error" : m.level === "warning" ? "warning" : "info"}`, text: m.text })),
-    n ? h("div", { class: "card" }, table(pv.heads, pv.rows)) : h("div", { class: "notice info", text: "没有需要压缩的文件。" }),
+    n ? h("div", { class: "card" }, table(pv.heads, pv.rows)) : h("div", { class: "notice info", text: `没有需要${verb}的文件。` }),
     pv.skipped.length ? h("div", { class: "card" }, h("h2", { text: `跳过（之前已完成）${pv.skipped.length} 个` }),
       h("div", { class: "muted", text: pv.skipped.slice(0, 50).join("、") + (pv.skipped.length > 50 ? " ……" : "") })) : null,
     pv.failed.map(f => h("div", { class: "notice error", text: `无法读取：${f.rel}（${f.reason}）` })),
@@ -274,10 +291,13 @@ function renderRun() {
     h("div", { class: "row muted" }, h("span", { id: "run-speed", text: "" }), h("div", { class: "spacer" }), h("span", { id: "run-eta", text: "" })),
     h("div", { class: "muted", style: "margin-top:12px", text: "全部" }),
     h("div", { class: "bar total", style: "margin:6px 0" }, h("div", { id: "run-total" })));
-  setMain(h("h1", { text: R.done ? "完成" : "正在压缩" }),
-    h("p", { class: "sub", text: R.done ? "" : "可以随时停止：未完成的文件会删除，下次从这里继续（包括自动寻找 CQ 的试编码阶段）。" }),
+  setMain(h("h1", { text: R.done ? "完成" : R.pv.predict ? "正在预测" : "正在压缩" }),
+    h("p", { class: "sub", text: R.done ? "" : R.pv.predict
+      ? "可以随时停止：正在预测的文件不写记录，临时文件会删除；已经预测完的保留。" : "可以随时停止：未完成的文件会删除，下次从这里继续（包括自动寻找 CQ 的试编码阶段）。" }),
     head,
-    R.results.length ? h("div", { class: "card" }, h("h2", { text: "各文件结果" }), resultsTable(R.results)) : null,
+    R.done && R.done.rows && R.done.rows.length
+      ? h("div", { class: "card", style: "overflow-x:auto" }, h("h2", { text: "预测汇总" }), table(R.done.heads, R.done.rows))
+      : R.results.length ? h("div", { class: "card" }, h("h2", { text: "各文件结果" }), resultsTable(R.results, R.pv.predict)) : null,
     h("div", { class: "card" }, h("h2", { text: "日志" }), logEl));
   logEl.scrollTop = logEl.scrollHeight;
   updateBars();
@@ -341,7 +361,7 @@ function runDone(d) {
   if (d.results && d.results.length) R.results = d.results;
   renderNav();
   if (vp.page === "run") renderRun();
-  toast(d.error ? `出错：${d.error}` : d.cancelled ? "已停止" : "压缩完成", d.error ? "error" : d.cancelled ? "warning" : "success");
+  toast(d.error ? `出错：${d.error}` : d.cancelled ? "已停止" : d.predict ? "预测完成" : "压缩完成", d.error ? "error" : d.cancelled ? "warning" : "success");
 }
 
 async function stopRun() {
@@ -356,9 +376,9 @@ function statusClass(s) {
   return s === "成功" ? "ok" : s === "失败" ? "err" : s === "跳过" ? "" : "warn";
 }
 
-function resultsTable(results) {
+function resultsTable(results, predict) {
   return h("table", {},
-    h("thead", {}, h("tr", {}, ["输出文件", "状态", "原大小", "输出", "压缩率", "质量", "耗时"].map(x => h("th", { text: x })))),
+    h("thead", {}, h("tr", {}, [predict ? "文件" : "输出文件", "状态", "原大小", predict ? "估算大小" : "输出", "压缩率", "质量", "耗时"].map(x => h("th", { text: x })))),
     h("tbody", {}, results.map(r => h("tr", { title: (r.notes || []).join("\n") },
       h("td", { text: r.output || r.source }),
       h("td", {}, h("span", { class: `status ${statusClass(r.status)}`, text: r.status })),
@@ -369,9 +389,18 @@ function resultsTable(results) {
 
 function doneCard(d) {
   if (!d.counts) {
-    return h("div", { class: `notice ${d.error ? "error" : "warning"}`, text: d.error ? `出错：${d.error}` : "已停止。未完成的文件已删除，下次从这里继续。" });
+    return h("div", { class: `notice ${d.error ? "error" : "warning"}`, text: d.error ? `出错：${d.error}` : d.predict ? "已停止。" : "已停止。未完成的文件已删除，下次从这里继续。" });
   }
   const c = d.counts;
+  if (d.predict) {
+    return h("div", {},
+      d.cancelled ? h("div", { class: "notice warning", text: "已中途停止：没预测完的文件不写记录，临时文件已删除。" }) : null,
+      h("div", { class: "notice info", text: `预测 ${c.ok} 个，跳过 ${c.skipped} 个，失败 ${c.failed} 个。没有生成任何压缩文件，原文件没有被修改。` }),
+      d.report ? h("p", { class: "muted", text: `汇总表：${d.report}` }) : null,
+      h("div", { class: "row", style: "margin-bottom:16px" },
+        d.output_dir ? h("button", { class: "btn primary", onclick: () => call("open_folder", d.output_dir) }, "打开汇总表文件夹") : null,
+        h("button", { class: "btn", onclick: () => show("home") }, "回到开始")));
+  }
   const box = (label, big, small) => h("div", { class: "card", style: "margin:0" },
     h("div", { class: "muted", text: label }), h("div", { class: "big-num", text: big }), h("div", { class: "muted", text: small }));
   return h("div", {},
@@ -401,8 +430,11 @@ async function renderStats() {
 
 async function renderHistory() {
   setMain(h("div", { class: "loading" }, h("div", { class: "spinner" })));
-  const t = await call("history"); if (!t || vp.page !== "history") return;
+  const t = await call("history", vp.historyKind || "all"); if (!t || vp.page !== "history") return;
+  const pick = h("select", { onchange: e => { vp.historyKind = e.target.value; show("history"); } },
+    t.kinds.map(k => h("option", { value: k.key, selected: k.key === t.kind }, k.label)));
   setMain(h("h1", { text: "处理记录" }), h("p", { class: "sub", text: `${t.title}。完整记录：${t.csv}` }),
+    h("div", { class: "row", style: "margin-bottom:12px" }, h("span", { class: "muted", text: "记录类型" }), pick),
     h("div", { class: "card" }, t.rows.length ? table(t.heads, t.rows) : h("div", { class: "muted", text: t.empty })));
 }
 

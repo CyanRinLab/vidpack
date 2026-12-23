@@ -85,6 +85,17 @@ class FileResult:
 
 
 @dataclass
+class PredictResult(FileResult):
+    """One file of a prediction run. quality = the predicted q, out_size = the ESTIMATED output size,
+    status 成功 = predicted, 跳过 = not predicted (q_note says why)."""
+    camera: str = ""
+    resolution: str = ""
+    duration: float = 0.0
+    limit: str = ""                      # the segment that kept the q from going higher
+    reused: bool = False                 # taken over from an earlier prediction, nothing measured
+
+
+@dataclass
 class BatchSummary:
     results: List[FileResult]
     seconds: float
@@ -94,6 +105,9 @@ class BatchSummary:
     input_dir: Optional[Path] = None
     totals: tuple = (0, 0, 0)      # all finished outputs in the manifest: (files, source bytes, output bytes)
     test_mode: bool = False
+    predict: bool = False                  # a prediction run: results are PredictResult, no output files
+    report: Optional[Path] = None          # its table in logs/predictions/
+    table: Optional[tuple] = None          # (heads, rows) of that table, as text
 
     def count(self, status: str) -> int:
         return sum(1 for r in self.results if r.status == status)

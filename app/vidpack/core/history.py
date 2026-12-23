@@ -47,8 +47,13 @@ COLUMNS: List[Tuple[str, str]] = [
     ("status", "状态"), ("test_seconds", "测试秒数"), ("notes", "备注"),
     ("vidpack_version", "vidpack版本"), ("ffmpeg_version", "FFmpeg版本"), ("gpu", "显卡"), ("driver", "显卡驱动"),
     ("class_key", "素材类别"),
+    ("record_type", "记录类型"), ("predict_mode", "预测方式"), ("est_bytes", "估算输出大小(字节)"),
+    ("fingerprint", "文件指纹"), ("settings_hash", "设置哈希"),
 ]
-INT_COLS = {"check_q_before", "check_steps", "iso", "bit_depth", "width", "height", "src_kbps", "src_bytes", "base_q", "offset", "final_q", "trial_count",
+REC_ENCODE, REC_PREDICT = "压缩", "预测"          # record_type; records of older versions have none = 压缩
+MODE_DEFAULT, MODE_EXACT = "默认", "精确"         # predict_mode
+SEARCHED = ("auto", "predicted")                  # q_source: a CQ that a successful search found
+INT_COLS = {"est_bytes", "check_q_before", "check_steps", "iso", "bit_depth", "width", "height", "src_kbps", "src_bytes", "base_q", "offset", "final_q", "trial_count",
             "out_bytes", "aq", "auto_cq", "test_seconds"}
 REAL_COLS = {"src_bpp", "fps", "duration_s", "target_mean", "target_p5", "best_trial_mean", "best_trial_low",
              "ratio", "seconds", "search_seconds", "full_mean", "full_p5", "full_seconds"}
@@ -144,13 +149,17 @@ class History:
         con.execute("CREATE TABLE IF NOT EXISTS trials (video_id INTEGER REFERENCES videos(id), "
                     "q INTEGER, vmaf_mean REAL, vmaf_low REAL, sample_bytes INTEGER, seconds REAL)")
         con.execute("CREATE TABLE IF NOT EXISTS trial_segments (video_id INTEGER REFERENCES videos(id), "
-                    "q INTEGER, kind TEXT, start_s REAL, vmaf_mean REAL, vmaf_low REAL, vmaf_min REAL)")
+                    "q INTEGER, kind TEXT, start_s REAL, vmaf_mean REAL, vmaf_low REAL, vmaf_min REAL, "
+                    "sample_bytes INTEGER)")
+        if "sample_bytes" not in {r[1] for r in con.execute("PRAGMA table_info(trial_segments)")}:
+            con.execute("ALTER TABLE trial_segments ADD COLUMN sample_bytes INTEGER")
         return con
 
     def add(self, record: Dict[str, Any], trials: Iterable[Dict[str, Any]] = ()):
         trials = list(trials)
         rec = {c: record.get(c) for c, _ in COLUMNS}
         rec["processed_at"] = rec["processed_at"] or datetime.now().isoformat(timespec="seconds")
+        rec["record_type"] = rec["record_type"] or REC_ENCODE
         rec["trial_count"] = len(trials)
         rec["trials"] = "; ".join(_trial_text(t) for t in trials)
         con = self._connect()
@@ -161,9 +170,10 @@ class History:
             con.executemany("INSERT INTO trials VALUES (?, ?, ?, ?, ?, ?)",
                             [(vid, t["q"], t["vmaf_mean"], t["vmaf_low"], t["sample_bytes"], t.get("seconds"))
                              for t in trials])
-            con.executemany("INSERT INTO trial_segments VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            [(vid, t["q"], g["kind"], g["start"], g["vmaf_mean"], g["vmaf_low"], g.get("vmaf_min"))
-                             for t in trials for g in t.get("segments") or []])
+            con.executemany("INSERT INTO trial_segments (video_id, q, kind, start_s, vmaf_mean, vmaf_low, vmaf_min, "
+                            "sample_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            [(vid, t["q"], g["kind"], g["start"], g["vmaf_mean"], g["vmaf_low"], g.get("vmaf_min"),
+                              g.get("sample_bytes")) for t in trials for g in t.get("segments") or []])
             con.commit()
         finally:
             con.close()
@@ -195,13 +205,50 @@ class History:
         finally:
             con.close()
 
-    def _finished(self) -> List[Dict[str, Any]]:
+    def prediction(self, fingerprint: Optional[str], settings_hash: str, ffmpeg_version: str,
+                   mode: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """The latest searched prediction of exactly this file, these settings and this FFmpeg, or None.
+        mode: only predictions made that way (默认 / 精确)."""
+        if not fingerprint or not self.db_path.exists():
+            return None
+        sql = ("SELECT * FROM videos WHERE record_type = ? AND fingerprint = ? AND settings_hash = ? "
+               "AND ffmpeg_version = ? AND final_q IS NOT NULL AND q_source IN ('auto', 'auto_not_reached')")
+        args = [REC_PREDICT, fingerprint, settings_hash, ffmpeg_version]
+        if mode:
+            sql += " AND predict_mode = ?"
+            args.append(mode)
+        con = self._connect()
+        con.row_factory = sqlite3.Row
+        try:
+            r = con.execute(sql + " ORDER BY id DESC LIMIT 1", args).fetchone()
+            return dict(r) if r else None
+        finally:
+            con.close()
+
+    def trials_of(self, video_id: int) -> List[Dict[str, Any]]:
+        """The trials of one record as add() got them (one entry per q, segments in their order)."""
+        con = self._connect()
+        con.row_factory = sqlite3.Row
+        try:
+            out: Dict[int, Dict[str, Any]] = {}
+            for r in con.execute("SELECT * FROM trials WHERE video_id = ? ORDER BY rowid", (video_id,)):
+                out.setdefault(r["q"], dict(r, segments={}))
+            for r in con.execute("SELECT * FROM trial_segments WHERE video_id = ? ORDER BY rowid", (video_id,)):
+                if r["q"] in out:
+                    out[r["q"]]["segments"].setdefault(r["kind"], dict(r))
+            return [dict(t, segments=list(t["segments"].values())) for t in out.values()]
+        finally:
+            con.close()
+
+    def _finished(self, predictions: bool = False) -> List[Dict[str, Any]]:
+        """Finished compressions (test runs and failures left out); predictions=True adds predictions."""
         return [r for r in self.rows()
-                if not r.get("test_seconds") and r.get("status") in ("成功", "比原文件大")]
+                if not r.get("test_seconds") and r.get("status") in ("成功", "比原文件大")
+                and (predictions or r.get("record_type") != REC_PREDICT)]
 
     @staticmethod
     def _stats(key: Tuple, rs: List[Dict[str, Any]]) -> "ClassStats":
-        qs = [r["final_q"] for r in rs if r.get("q_source") == "auto"]
+        qs = [r["final_q"] for r in rs if r.get("q_source") in SEARCHED]
         ratios = [r["ratio"] for r in rs if r.get("ratio") and r.get("q_source") != "copy"]
         mean = sum(qs) / len(qs) if qs else None
         std = math.sqrt(sum((q - mean) ** 2 for q in qs) / len(qs)) if qs else None
@@ -225,14 +272,19 @@ class History:
         return [self._stats(k, rs) for k, rs in sorted(groups.items())]
 
     def chosen_qs(self, target_mean: float, target_p5: float) -> Dict[Tuple[str, str], List[int]]:
-        """Auto-searched q values that reached the target, per (class, preset), from finished runs
-        with the same targets (AQ on and off pooled, like class_merged)."""
-        out: Dict[Tuple[str, str], List[int]] = {}
-        for r in self._finished():
+        """Auto-searched q values that reached the target, per (class, preset), from finished runs and
+        predictions with the same targets (AQ on and off pooled, like class_merged). The same file counts
+        once (its latest search); a compression that took over a predicted CQ is not a search of its own."""
+        latest: Dict[Any, Dict[str, Any]] = {}
+        for r in self._finished(predictions=True):
             if r.get("q_source") != "auto" or r.get("final_q") is None:
                 continue
             if r.get("target_mean") != target_mean or r.get("target_p5") != target_p5:
                 continue
+            fp = r.get("fingerprint")
+            latest[(fp, r["preset"]) if fp else r["id"]] = r       # records of older versions have no fingerprint
+        out: Dict[Tuple[str, str], List[int]] = {}
+        for r in latest.values():
             out.setdefault((r["class_key"], r["preset"]), []).append(int(r["final_q"]))
         return out
 

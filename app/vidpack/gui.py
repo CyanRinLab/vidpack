@@ -207,7 +207,7 @@ class Api:
             return {"error": "上一批还在压缩"}
         if kind not in ORIGIN:
             return {"error": f"未知的开始方式：{kind}"}
-        state = self._s.run_state(kind if kind != "custom" else "last", self._state)
+        state = self._s.run_state(kind if kind != "custom" else "last", self._state)     # predict: see run_state
         try:
             self._prep = self._s.prepare(state, ORIGIN[kind])
         except (FileNotFoundError, ValueError, RuntimeError, ConfigError, OSError) as e:
@@ -269,7 +269,14 @@ class Api:
 
     def _summary(self, s, prep: Prepared, error: str) -> Dict[str, Any]:
         if s is None:
-            return {"error": error, "cancelled": not error, "output_dir": str(prep.plan.out_dir), "results": []}
+            return {"error": error, "cancelled": not error, "output_dir": str(prep.plan.out_dir), "results": [],
+                    "predict": prep.preview["predict"]}
+        if s.predict:
+            heads, rows = s.table or ([], [])
+            return {"error": error, "cancelled": s.cancelled, "predict": True, "results": [],
+                    "counts": {"ok": s.count(ST_OK), "skipped": s.count(ST_SKIPPED), "failed": s.count(ST_FAILED)},
+                    "heads": heads, "rows": rows, "report": str(s.report or ""),
+                    "output_dir": str(s.report.parent) if s.report else ""}
         done = [r for r in s.results if r.status in (ST_OK, ST_LARGER) and r.out_size]
         tin, tout = sum(r.in_size for r in done), sum(r.out_size for r in done)
         n, all_in, all_out = s.totals
@@ -287,8 +294,8 @@ class Api:
     def stats(self) -> Dict[str, Any]:
         return self._s.stats_table()
 
-    def history(self) -> Dict[str, Any]:
-        return self._s.history_table(100)
+    def history(self, kind: str = "all") -> Dict[str, Any]:
+        return self._s.history_table(100, kind)
 
     def open_folder(self, path: str) -> Dict[str, Any]:
         p = Path(path)

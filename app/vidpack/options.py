@@ -49,6 +49,10 @@ GROUPS: List[Dict[str, Any]] = [
     {"key": "advanced", "label": "高级", "submenu": True,
      "summary": "压完更大时{larger_short} · 源已高效时{efficient_short} · 已完成的{redo_short}",
      "help": "文件处理方式和输入、输出文件夹。"},
+    # own_page: not part of 定制; the menu and the GUI show it on the prediction page
+    {"key": "predict", "label": "预测 CQ（不压缩）", "own_page": True,
+     "help": "只找出每个视频该用的 {q_word}，估算压完多大，不生成压缩文件。画质目标沿用“定制 → 自动寻找 {q_word}”"
+             "里的设置。之后压缩同一个文件时，文件、设置、FFmpeg 都没变就直接用预测结果，不再搜索。"},
 ]
 
 # One-line description of the current settings (top of the custom menu, GUI header).
@@ -222,7 +226,31 @@ OPTIONS: List[Dict[str, Any]] = [
      "cli_help": "输出文件夹（默认：不写输入时是 output/，写了输入时是它旁边的 <名>_vidpack）",
      "job": "output_dir"},
 
+    # ---------------------------------------------------------------- 预测
+    {"key": "exact_predict", "group": "predict", "label": "精确预测", "type": "choice", "default": False,
+     "show_if": {"predict_only": True},
+     "choices": [{"value": False, "label": "关", "help": "只测样片，快；长视频实际压缩时，整片校验可能再降 1～2 档"},
+                 {"value": True, "label": "开", "help": "在临时文件夹完整编码一次，走整片校验和降档，得出最终 {q_word}"}],
+     "help": "只影响会做整片校验的长视频；短片两种方式结果一样。",
+     "cli": {"flag": "--exact-predict", "switch": True},
+     "cli_help": "配合 --predict-only：在临时文件夹完整编码一次，走整片校验和降档，得出最终 CQ",
+     "job": "exact_predict"},
+    {"key": "force_predict", "group": "predict", "label": "重新预测", "type": "choice", "default": False,
+     "remember": False, "show_if": {"predict_only": True},
+     "choices": [{"value": False, "label": "关", "help": "文件、设置、FFmpeg 都没变的，沿用上次预测"},
+                 {"value": True, "label": "开", "help": "全部重新测"}],
+     "help": "不会记住，下次打开恢复为关。",
+     "cli": {"flag": "--force-predict", "switch": True},
+     "cli_help": "配合 --predict-only：已有一致的预测记录也重新测",
+     "job": "force_predict"},
+
     # ---------------------------------------------------------------- not in the custom menu
+    {"key": "predict_only", "group": None, "label": "预测 CQ（不压缩）", "type": "choice", "default": False,
+     "menu": False, "remember": False,
+     "choices": [{"value": False, "label": "关"}, {"value": True, "label": "开"}],
+     "cli": {"flag": "--predict-only", "switch": True},
+     "cli_help": "只预测每个视频该用的 CQ 和压完的大小，不压缩、不写输出文件夹；汇总表存到 logs/predictions/",
+     "job": "predict_only"},
     {"key": "test_seconds", "group": None, "label": "快速测试", "type": "number", "default": 0, "int": True,
      "menu": False, "remember": False,
      "cli": {"flag": "--test-seconds", "metavar": "N"}, "cli_help": ">0：每个文件只压前 N 秒（不记入断点清单）",

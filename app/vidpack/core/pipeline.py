@@ -21,7 +21,8 @@ from .events import (ERROR, WARNING, ST_CANCELLED, ST_FAILED, ST_LARGER, ST_OK, 
                      LogEvent, Reporter)
 from .exiftool import ExifTool
 from .filters import FilterChain
-from .history import ErrorLogSink, History, class_key, gpu_info, iso_band, read_iso, res_class
+from .history import MODE_DEFAULT, MODE_EXACT, ErrorLogSink, History, class_key, gpu_info, iso_band, read_iso, res_class
+from .identity import fingerprint, settings_hash
 from .manifest import DISCARDED_LARGER, DONE, FAILED, Manifest
 from .naming import CaptureTime, capture_time, dedupe, render_name
 from .probe import MediaInfo, ProbeError, ffprobe_json, first_video_stream, probe_file, to_float
@@ -54,6 +55,22 @@ class JobOptions:
     low_frame_vmaf: Optional[float] = None
     low_frame_share: Optional[float] = None
     auto_range: Optional[Tuple[int, int]] = None   # None = preset quality - range_below .. + range_above
+    predict_only: bool = False            # only find the CQ, write no output (core/predict.py)
+    exact_predict: bool = False           # prediction: also the whole-file check on a temporary encode
+    force_predict: bool = False           # prediction: measure again even when an earlier one still fits
+
+
+@dataclass
+class Prediction:
+    """An earlier prediction of the same file with the same settings and FFmpeg."""
+    q: int
+    reached: bool
+    exact: bool
+    made_at: str
+    limit: str
+    est_bytes: int
+    segments: List[quality.Segment]        # the regular samples (no 校验点)
+    trials: List[quality.Trial]            # the search trials, regular samples only
 
 
 @dataclass
@@ -77,6 +94,9 @@ class Item:
     class_key: str = ""
     bpp: Optional[float] = None          # source bits per pixel per frame
     efficient: str = ""                  # "源已高效" reason when the source would be copied as is
+    pred: Optional[Prediction] = None    # auto: use this earlier prediction instead of searching
+    fingerprint: Optional[str] = None    # see core/identity.py
+    settings_hash: str = ""
 
 
 @dataclass
@@ -89,7 +109,7 @@ class Plan:
     preset_key: str
     total: int
     items: List[Item]
-    manifest: Manifest
+    manifest: Optional[Manifest]          # None for a prediction: it does not look at the output folder
     messages: List[LogEvent] = field(default_factory=list)   # warnings / errors raised while planning
 
     @property
@@ -347,8 +367,49 @@ class BatchRunner:
             if it.window:
                 it.window_note = (f"同类 {len(qs)} 条记录 {self.q_word} {min(qs)}～{max(qs)}，"
                                   f"先搜 {it.window[0]}～{it.window[1]}")
+            it.pred = self._find_prediction(it)
         it.encoder_label = {"auto": f"{self.enc_name} 自动", "copy": "直接复制"}.get(it.q_plan) \
             or self._label(it.quality)
+
+    def _identify(self, it: Item):
+        """Fill in the file fingerprint and the settings hash (once)."""
+        if it.fingerprint is None:
+            it.fingerprint = fingerprint(it.src, it.stat.st_size, it.stat.st_mtime_ns)
+        if not it.settings_hash:
+            it.settings_hash = settings_hash(self.preset_key, self.v_template, self.presets.get("gop_seconds", 2),
+                                             self.filters.build(it.info, it.cls), self.auto_cfg)
+
+    def _find_prediction(self, it: Item, mode: Optional[str] = None) -> Optional[Prediction]:
+        """The latest prediction of this very file with the current settings and FFmpeg, or None."""
+        self._identify(it)
+        try:
+            r = self.history.prediction(it.fingerprint, it.settings_hash, self.tools.ffmpeg_version, mode)
+            rows = self.history.trials_of(r["id"]) if r else []
+        except Exception as e:              # sqlite3.Error, a locked database ...: just search as usual
+            self.rep.warning(f"{it.rel}: 读取预测记录失败，重新搜索：{e}")
+            return None
+        if not r:
+            return None
+        c = self.auto_cfg
+        segs: Dict[str, quality.Segment] = {}
+        trials = []
+        for t in rows:
+            results = []
+            for g in t["segments"]:
+                if g["kind"] == "校验点":
+                    continue
+                segs.setdefault(g["kind"], quality.Segment(
+                    g["kind"], g["start_s"], it.info.duration if g["kind"] == "整片" else c["seg"]))
+                worst = [(g["start_s"], g["vmaf_min"])] if g["vmaf_min"] is not None else []
+                results.append(quality.SegResult(g["kind"], g["start_s"], g["vmaf_mean"], g["vmaf_low"], worst,
+                                                 size=g["sample_bytes"] or 0))
+            trials.append(quality.Trial(t["q"], t["vmaf_mean"], t["vmaf_low"], t["sample_bytes"] or 0,
+                                        t["seconds"] or 0.0, results))
+        if not segs:
+            return None
+        return Prediction(int(r["final_q"]), r["q_source"] == "auto", r["predict_mode"] == MODE_EXACT,
+                          str(r["processed_at"] or "")[:16].replace("T", " "), r["limit_segment"] or "",
+                          int(r["est_bytes"] or 0), list(segs.values()), trials)
 
     def _efficient(self, info: MediaInfo, bpp: Optional[float]) -> str:
         """Reason text when the source is already HEVC / AV1 at a low bits-per-pixel, else ""."""
@@ -366,6 +427,8 @@ class BatchRunner:
         c, w = self.auto_cfg, self.q_word
         if it.q_plan == "copy":
             return f"不重压，直接复制原片：{it.efficient}"
+        if it.pred is not None:
+            return f"{w} {it.pred.q}（使用预测结果，不再搜索）" + ("，整片校验" if c["full_check"] else "")
         if it.q_plan == "auto":
             first = f"，先搜 {it.window[0]}～{it.window[1]}" if it.window else ""
             return f"自动（{w} {c['lo']}～{c['hi']}，二分法{first}）" + ("，整片校验" if c["full_check"] else "")
@@ -394,7 +457,7 @@ class BatchRunner:
         self._setup_quality(rep)
 
         files = scan(in_dir, out_dir)
-        manifest = Manifest(out_dir)
+        manifest = None if opt.predict_only else Manifest(out_dir)
         items: List[Item] = []
         for f in files:
             rel = str(f.relative_to(in_dir))
@@ -403,8 +466,8 @@ class BatchRunner:
             except OSError as e:
                 items.append(Item(f, rel, None, result=FileResult(f, rel, status=ST_FAILED, notes=[str(e)])))
                 continue
-            it = Item(f, rel, st, prev=manifest.get(rel))
-            if not opt.test_seconds:
+            it = Item(f, rel, st, prev=manifest.get(rel) if manifest is not None else None)
+            if manifest is not None and not opt.test_seconds:
                 done = manifest.is_done(rel, st.st_size, st.st_mtime_ns, out_dir, self.settings_key, opt.redo_changed)
                 if done:
                     note = "之前已完成" if done.get("status") == DONE else "之前压完比原文件大，已丢弃"
@@ -427,7 +490,8 @@ class BatchRunner:
                 it.result = FileResult(it.src, it.rel, in_size=it.stat.st_size, status=ST_FAILED,
                                        notes=[f"无法读取：{e}"])
                 rep.error(f"{it.rel}: 无法读取（{e}）")
-        self._assign_names([it for it in todo if it.result is None], manifest, out_dir)
+        if manifest is not None:
+            self._assign_names([it for it in todo if it.result is None], manifest, out_dir)
         return Plan(in_dir, out_dir, backend.label, self.preset_key, len(files), items, manifest)
 
     def _run(self, in_dir: Path, out_dir: Path, plan: Optional[Plan]) -> BatchSummary:
@@ -563,13 +627,9 @@ class BatchRunner:
 
         # ---- audio: every track decided on its own ----
         a_cfg = self.presets.get("audio", {})
-        copy_codecs = set(a_cfg.get("copy_codecs", []))
-        skip = {c.lower() for c in self.settings.get("audio", {}).get("skip_codecs", [])}
         a_maps, a_args, a_desc = [], [], []
-        for s in info.audio:
-            name = (s.get("codec_name") or "").lower()
-            tag = (s.get("codec_tag_string") or "").lower()
-            if not name or name == "none" or name in skip or tag in skip:
+        for s, name, tag, action in self._audio_plan(info):
+            if action == "skip":
                 msg = f"跳过音轨 #{s.get('index')}（{name or tag or '未知编码'}，FFmpeg 无法处理"
                 msg += "，iPhone 空间音频）" if "apac" in (name, tag) else "）"
                 rep.warning(f"{it.rel}: {msg}")
@@ -577,7 +637,7 @@ class BatchRunner:
                 continue
             k = len(a_maps)
             a_maps += ["-map", f"0:{s['index']}"]
-            if name in copy_codecs:
+            if action == "copy":
                 a_args += [f"-c:a:{k}", "copy"]
                 a_desc.append(f"{name} 直接复制")
             else:
@@ -602,7 +662,18 @@ class BatchRunner:
 
         search, reuse = None, None
         check: Dict[str, Any] = {}             # auto CQ extras for the record: segments, eye check, full check
-        if it.q_plan == "auto":
+        if it.pred is not None:
+            p = it.pred
+            q, bonus = p.q, 0
+            check.update(segments=p.segments, gop=gop, color_args=color_args, search_trials=p.trials, limit=p.limit)
+            res.q_note = "使用预测结果"
+            how = f"{p.made_at} 的{MODE_EXACT if p.exact else MODE_DEFAULT}预测"
+            rep.info(f"  → 使用预测结果 {self.q_word} {q}（{how}，文件、设置、FFmpeg 都没变），跳过搜索")
+            res.notes.append(f"使用预测结果（{how}）")
+            if not p.reached:
+                rep.warning(f"  预测时范围内没有每段都达标的 {self.q_word}，用的是范围下限")
+                res.notes.append("预测时未达标，用范围下限")
+        elif it.q_plan == "auto":
             try:
                 search, segs, secs, reuse = self._search_q(it, gop, color_args, keep_whole=not vf)
                 check.update(segments=segs, search_seconds=secs, gop=gop, color_args=color_args,
@@ -724,7 +795,7 @@ class BatchRunner:
 
         # ---- checks ----
         self._verify(it, out_path, expect, res)
-        if search is not None:
+        if search is not None or it.pred is not None:
             new_q = self._full_check(it, out_path, res, check)
             if new_q is not None:
                 self._reencode(it, idx, q, new_q, make_cmd(new_q, None), tmp_path, out_path, comment, expect,
@@ -829,6 +900,18 @@ class BatchRunner:
         rep.emit(FileFinished(idx, res))
         return res
 
+    def _audio_plan(self, info: MediaInfo) -> List[Tuple[Dict[str, Any], str, str, str]]:
+        """Every audio track: (stream, codec name, codec tag, skip | copy | encode)."""
+        copy_codecs = set(self.presets.get("audio", {}).get("copy_codecs", []))
+        skip = {c.lower() for c in self.settings.get("audio", {}).get("skip_codecs", [])}
+        out = []
+        for s in info.audio:
+            name = (s.get("codec_name") or "").lower()
+            tag = (s.get("codec_tag_string") or "").lower()
+            bad = not name or name == "none" or name in skip or tag in skip
+            out.append((s, name, tag, "skip" if bad else "copy" if name in copy_codecs else "encode"))
+        return out
+
     # ------------------------------------------------------------------ automatic CQ
     @staticmethod
     def _color_args(info: MediaInfo) -> List[str]:
@@ -913,7 +996,8 @@ class BatchRunner:
             r = run_tool(cmd, cancel=self.cancel)
             if r.returncode != 0 or not seg.exists():
                 raise RuntimeError("试编码失败：" + (quality.first_error(r.stderr) or f"exit {r.returncode}"))
-            size += seg.stat().st_size
+            seg_bytes = seg.stat().st_size
+            size += seg_bytes
             vm = quality.vmaf(self.tools.ffmpeg, seg, it.src, work, ref_args=cut, model=c["model"],
                               scale_height=c["scale"], tag=f"q{q}_{i}", cancel=self.cancel)
             if keep_dir is not None:
@@ -923,7 +1007,7 @@ class BatchRunner:
             if not vm.frames:
                 raise RuntimeError(f"VMAF 没有算出任何帧（{g.kind}）")
             sr = quality.SegResult(g.kind, g.start, vm.mean, vm.low(c["pct"]),
-                                   [(g.start + n / fps, v) for n, v in vm.worst(3)])
+                                   [(g.start + n / fps, v) for n, v in vm.worst(3)], size=seg_bytes)
             if g.kind == "校验点":
                 sr.spots = quality.low_frame_spots(vm.frames, fps, c["low_vmaf"], c["low_share"], c["low_window"],
                                                    offset=g.start)
@@ -1044,7 +1128,8 @@ class BatchRunner:
             res.notes.append(f"需肉眼检查：{msg}")
         if down.steps == 0:
             return None
-        rep.info(f"  → 降到 {w} {down.q}（降 {down.steps} 档），完整重压一次，之后不再校验")
+        rep.info(f"  → 降到 {w} {down.q}（降 {down.steps} 档）"
+                 + ("" if self.opt.predict_only else "，完整重压一次，之后不再校验"))
         return down.q
 
     def _reencode(self, it: Item, idx: int, q0: int, q: int, cmd: List[str], tmp_path: Path, out_path: Path,
@@ -1107,12 +1192,17 @@ class BatchRunner:
         rep.info(f"  对比截图 → {folder}：" + "；".join(x.describe() for x in shots))
 
     # ------------------------------------------------------------------ history
-    def _record(self, it: Item, res: FileResult, search, check: Optional[Dict[str, Any]]):
+    def _record(self, it: Item, res: FileResult, search, check: Optional[Dict[str, Any]],
+                extra: Optional[Dict[str, Any]] = None):
+        """Write one history record. extra: column values that replace the ones worked out here."""
         info, cls, c, opt = it.info, it.cls, self.auto_cfg, self.opt
+        self._identify(it)
         v = info.video
         w, h = int(v.get("width") or 0), int(v.get("height") or 0)
         if it.q_plan == "auto":
             src = "auto" if search and search.reached else "auto_not_reached" if search else "auto_failed"
+            if search is None and it.pred is not None:
+                src = "predicted" if it.pred.reached else "predicted_not_reached"
         else:
             src = it.q_plan
         bt = search.best_trial if search else None
@@ -1143,13 +1233,16 @@ class BatchRunner:
             check_steps=ck.get("steps_applied", ck.get("steps")) if ck.get("trigger") else None,
             status=res.status, test_seconds=opt.test_seconds or 0, notes="；".join(res.notes),
             vidpack_version=__version__, ffmpeg_version=self.tools.ffmpeg_version, gpu=gpu, driver=driver,
-            class_key=it.class_key)
+            class_key=it.class_key, fingerprint=it.fingerprint,
+            settings_hash=it.settings_hash if self.auto_on else None)
+        rec.update(extra or {})
         trials = [dict(q=t.q, vmaf_mean=round(t.mean, 3), vmaf_low=round(t.low, 3), sample_bytes=t.size,
                        seconds=round(t.seconds, 1),
                        passed=t.passes(c["target_mean"], c["target_p5"]),
                        segments=[dict(kind=g.kind, start=round(g.start, 3), vmaf_mean=round(g.mean, 3),
                                       vmaf_low=round(g.low, 3),
-                                      vmaf_min=round(g.worst[0][1], 3) if g.worst else None)
+                                      vmaf_min=round(g.worst[0][1], 3) if g.worst else None,
+                                      sample_bytes=g.size or None)
                                  for g in t.segments])
                   for t in (search.trials if search else []) + list(ck.get("down_trials") or [])]
         try:

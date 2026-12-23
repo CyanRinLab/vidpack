@@ -172,6 +172,7 @@ class SegResult:
     low: float                 # the chosen percentile (5th) of this segment's frames
     worst: List[Tuple[float, float]] = field(default_factory=list)   # (source second, score), lowest first
     spots: List["LowSpot"] = field(default_factory=list)   # 1 s windows with too many low frames (校验点 only)
+    size: int = 0              # bytes of this encoded sample
 
     def margin(self, target_mean: float, target_low: float) -> float:
         """The 校验点 (whole-file check spot) is cut on purpose around the worst second, so its percentile

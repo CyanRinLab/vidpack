@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from . import __version__, cli, options
 from .app import ORIGIN, Session, check_encoders, resolve_dirs  # noqa: F401  (re-exported for tests)
-from .core.config import APP_DIR, ConfigError, load_presets, load_settings, update_local_settings
+from .core.config import APP_DIR, ConfigError, load_presets, load_settings, logs_dir, update_local_settings
 from .core.events import ERROR, WARNING, LogEvent
 from .core.tools import ToolNotFound, find_tools
 
@@ -175,6 +175,7 @@ class Menu:
                 Choice("▶ 快速开始 — 默认设置，预览后开始", value="quick"),
                 Choice(f"▶ 按上次设置开始 — {self.summary()}", value="last"),
                 Choice(f"  快速测试 — 每个文件只压前 {TEST_SECONDS} 秒，固定用预设参数", value="test"),
+                Choice("  预测 CQ（不压缩）— 只找出每个视频该用的 CQ，估算压完多大", value="predict"),
                 Choice("  定制 — 编码、质量、AQ、自动寻找 CQ、高级", value="custom"),
                 Choice("  查看各类素材统计", value="stats"),
                 Choice("  处理记录", value="history"),
@@ -188,6 +189,9 @@ class Menu:
                     return 0
             elif pick == "custom":
                 if self.custom() == "exit":
+                    return 0
+            elif pick == "predict":
+                if self.predict_menu() == "exit":
                     return 0
             elif pick == "stats":
                 self.show_stats()
@@ -207,6 +211,8 @@ class Menu:
             ctx = self.ctx()
             rows = []
             for g in options.GROUPS:
+                if g.get("own_page"):
+                    continue
                 if g.get("submenu"):
                     rows.append((f"group:{g['key']}", g["label"] + " ▸", options.text(g.get("summary", ""), self.state, ctx)))
                 else:
@@ -251,6 +257,33 @@ class Menu:
                 return
             last = pick
             self.edit(options.BY_KEY[pick])
+
+    # ---- 预测 CQ
+    def predict_menu(self) -> Optional[str]:
+        """Input folder + the prediction switches, then preview and run."""
+        g = next(x for x in options.GROUPS if x["key"] == "predict")
+        last = "start"
+        while True:
+            self.ui.clear()
+            self._header()
+            state = self.run_state("predict")
+            ctx = self.ctx(state)
+            print(f"{g['label']}\n\n{options.text(g['help'], state, ctx)}\n")
+            opts = [options.BY_KEY["input"]] + options.menu_options("predict", state)
+            w = max(text_width(o["label"]) for o in opts) + 2
+            Choice = self.ui.q.Choice
+            choices = [Choice("▶ 开始预测", value="start")]
+            choices += [Choice(pad(o["label"], w) + options.value_text(o, state, ctx), value=o["key"]) for o in opts]
+            choices.append(Choice("  返回", value="back"))
+            pick = self.ui.select(g["label"], choices, default=last)
+            if pick in (BACK, "back", None):
+                return None
+            last = pick
+            if pick == "start":
+                if self.start(state, ORIGIN["predict"]) == "exit":
+                    return "exit"
+            else:
+                self.edit(options.BY_KEY[pick])
 
     def reset(self):
         Choice = self.ui.q.Choice
@@ -340,14 +373,21 @@ class Menu:
         self.ui.select("", [self.ui.q.Choice("返回", value="back")])
 
     def show_history(self, limit: int = 30):
-        self.ui.clear()
-        t = self.s.history_table(limit)
-        print(f"{t['title']}；完整记录：{t['csv']}\n")
-        if t["rows"]:
-            print_table(t["heads"], t["rows"])
-        else:
-            print("  " + t["empty"])
-        self.ui.select("", [self.ui.q.Choice("返回", value="back")])
+        Choice, kind = self.ui.q.Choice, "all"
+        while True:
+            self.ui.clear()
+            t = self.s.history_table(limit, kind)
+            print(f"{t['title']}；完整记录：{t['csv']}\n")
+            if t["rows"]:
+                print_table(t["heads"], t["rows"])
+            else:
+                print("  " + t["empty"])
+            pick = self.ui.select("", [Choice("返回", value="back")] +
+                                  [Choice(f"只看：{k['label']}" if k["key"] != "all" else "看全部", value=k["key"])
+                                   for k in t["kinds"] if k["key"] != kind])
+            if pick in (BACK, "back", None):
+                return
+            kind = pick
 
     # ---- preview -> run -> after
     def start(self, state=None, origin: str = "") -> Optional[str]:
@@ -364,9 +404,11 @@ class Menu:
         self.show_preview(prep.preview)
         n = prep.preview["to_encode"]
         Choice = self.ui.q.Choice
-        choices = ([Choice(f"▶ 开始压缩（{n} 个文件）", value="go")] if n else []) + \
-                  [Choice("返回主菜单", value="back")]
-        msg = "确认开始？" if n else "没有需要压缩的文件。"
+        predict = prep.preview["predict"]
+        verb = "预测" if predict else "压缩"
+        choices = ([Choice(f"▶ 开始{verb}（{n} 个文件）", value="go")] if n else []) + \
+                  [Choice("返回" if predict else "返回主菜单", value="back")]
+        msg = "确认开始？" if n else f"没有需要{verb}的文件。"
         if self.ui.select(msg, choices, default="go" if n else "back") != "go":
             return None
 
@@ -375,19 +417,21 @@ class Menu:
         try:
             summary = self.s.run(prep, renderer)
         except KeyboardInterrupt:
-            renderer(LogEvent(WARNING, "已停止。未完成的文件已删除，下次从这里继续。"))
+            renderer(LogEvent(WARNING, "已停止。" if predict else "已停止。未完成的文件已删除，下次从这里继续。"))
             summary = None
         except (FileNotFoundError, ValueError, RuntimeError, ConfigError, OSError) as e:
             renderer(LogEvent(ERROR, str(e)))
             summary = None
+        if predict:
+            return self.after(logs_dir(self.settings) / "predictions", "打开汇总表文件夹")
         out_dir = summary.output_dir if summary else prep.plan.out_dir
         return self.after(out_dir)
 
-    def after(self, out_dir: Path) -> Optional[str]:
+    def after(self, out_dir: Path, open_label: str = "打开输出文件夹") -> Optional[str]:
         Choice = self.ui.q.Choice
         while True:
             print()
-            choices = [Choice("打开输出文件夹", value="open"), Choice("回主菜单", value="menu"),
+            choices = [Choice(open_label, value="open"), Choice("回主菜单", value="menu"),
                        Choice("退出", value="exit")]
             pick = self.ui.select("接下来？", choices, default="menu")
             if pick == "open":
@@ -400,15 +444,20 @@ class Menu:
 
     def show_preview(self, pv: Dict[str, Any]):
         """Print the preview data built by app.Session.preview."""
-        print("预览（还没有开始压缩）\n")
+        verb = "预测" if pv["predict"] else "压缩"
+        print(f"预览（还没有开始{verb}）\n")
         if pv["origin"]:
             print(f"  设置  {pv['origin']}")
         print(f"  输入  {pv['in_dir']}")
         print(f"  输出  {pv['out_dir']}")
         extra = ("   AQ 开" if pv["aq"] else "") + (f"   {pv['test']}" if pv["test"] else "")
         print(f"  编码  {pv['encoder']}   {pv['quality']}{extra}")
-        print(f"  处理  {pv['handling']}")
-        print(f"  视频  共 {pv['total']} 个：要压 {pv['to_encode']} 个，跳过 {pv['skipped_count']} 个"
+        if pv["predict"]:
+            print(f"  视频  共 {pv['total']} 个", end="")
+        else:
+            print(f"  处理  {pv['handling']}")
+            print(f"  视频  共 {pv['total']} 个：要压 {pv['to_encode']} 个，跳过 {pv['skipped_count']} 个", end="")
+        print(""
               + (f"，无法读取 {pv['failed_count']} 个" if pv["failed_count"] else ""))
         for m in pv["messages"]:
             print("  " + self._c(m["level"], m["text"]))
@@ -426,7 +475,7 @@ class Menu:
                     print(f"{i:>2} " + "  ".join(pad(c, ws[j]) for j, c in enumerate(r)))
             else:
                 for i, r in enumerate(rows, 1):
-                    print(f"{i:>2} {r[0]}\n     → {r[1]}   {r[2]}   {r[3]}   {r[4]}")
+                    print(f"{i:>2} {r[0]}\n     → " + "   ".join(r[1:]))
         sk = pv["skipped"]
         if sk:
             print("\n  跳过（之前已完成）：" + "、".join(sk[:8]) + (f" 等 {len(sk)} 个" if len(sk) > 8 else ""))

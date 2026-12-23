@@ -11,7 +11,8 @@ from .core import backends
 from .core.config import ConfigError, load_presets, load_settings
 from .core.events import (ERROR, SUCCESS, WARNING, BatchPlanned, CancelToken, Event, FileFinished,
                           FileProgress, FileStarted, LogEvent, Reporter)
-from .core.pipeline import BatchRunner, JobOptions
+from .core.pipeline import JobOptions
+from .core.predict import make_runner
 from .core.tools import ToolNotFound, find_tools
 
 COLORS = {"debug": "\033[90m", "info": "\033[37m", SUCCESS: "\033[92m", WARNING: "\033[93m",
@@ -122,7 +123,7 @@ def main(argv=None) -> int:
 
     opts = options_from_args(args)
     cancel = CancelToken()
-    runner = BatchRunner(opts, settings, presets, tools, Reporter(console), cancel)
+    runner = make_runner(opts, settings, presets, tools, Reporter(console), cancel)
     try:
         summary = runner.run()
     except KeyboardInterrupt:
