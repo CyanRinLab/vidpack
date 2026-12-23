@@ -34,7 +34,10 @@ def copy_tags(et: ExifTool, src: Path, dst: Path, comment: str, map_to_xmp: bool
     if comment:
         args.append(f"-Keys:Comment={comment}")
     args += ["-overwrite_original", str(dst)]
-    code, out, err = et.execute(args, timeout=1800)
+    try:
+        code, out, err = et.execute(args, timeout=1800)
+    except (OSError, RuntimeError, ValueError) as e:
+        return str(e)
     if code != 0:
         return (err or out).strip().splitlines()[-1] if (err or out).strip() else f"exit code {code}"
     return None

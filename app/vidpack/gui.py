@@ -237,8 +237,8 @@ class Api:
             summary = self._s.run(prep, self._on_event)
         except KeyboardInterrupt:
             error = ""
-        except (FileNotFoundError, ValueError, RuntimeError, ConfigError, OSError) as e:
-            error = str(e)
+        except Exception as e:              # noqa: BLE001 - the page waits for "done", whatever happened
+            error = str(e) or type(e).__name__
         self._prep = None
         self._push("done", self._summary(summary, prep, error))
 

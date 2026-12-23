@@ -313,7 +313,7 @@ class BatchRunner:
         ac = self.settings.get("auto_cq", {})
         lo, hi = opt.auto_range or (base - int(ac.get("range_below", 5)), base + int(ac.get("range_above", 7)))
         self.auto_cfg = {
-            "target_mean": float(opt.target_mean if opt.target_mean is not None else ac.get("target_mean", 95)),
+            "target_mean": float(opt.target_mean if opt.target_mean is not None else ac.get("target_mean", 93)),
             "target_p5": float(opt.target_p5 if opt.target_p5 is not None else ac.get("target_p5", 90)),
             "pct": float(ac.get("low_percentile", 5)),
             "min_seconds": float(opt.auto_min_seconds if opt.auto_min_seconds is not None
@@ -362,7 +362,11 @@ class BatchRunner:
                                  cls.type, cls.base, info.duration, c["min_seconds"])
         if it.q_plan == "auto":
             if self._chosen_qs is None:
-                self._chosen_qs = self.history.chosen_qs(c["target_mean"], c["target_p5"])
+                try:
+                    self._chosen_qs = self.history.chosen_qs(c["target_mean"], c["target_p5"])
+                except Exception as e:          # sqlite3.Error: a damaged or locked database
+                    self._chosen_qs = {}
+                    self.rep.warning(f"读取历史记录失败，这次不参考以前的结果：{e}")
             qs = self._chosen_qs.get((it.class_key, self.preset_key), [])
             it.window = quality.history_window(qs, c["lo"], c["hi"])
             if it.window:
@@ -459,6 +463,8 @@ class BatchRunner:
 
         files = scan(in_dir, out_dir)
         manifest = None if opt.predict_only else Manifest(out_dir)
+        if manifest is not None and manifest.problem:
+            rep.warning(manifest.problem)
         items: List[Item] = []
         for f in files:
             rel = str(f.relative_to(in_dir))
@@ -480,14 +486,14 @@ class BatchRunner:
         todo = [it for it in items if it.result is None]
         for it in todo:
             if self.cancel.cancelled:
-                break
+                raise Cancelled()
             try:
                 it.info = probe_file(it.src, self.tools.ffprobe, self.et)
                 it.cls = classify(it.info, self.settings, it.rel, opt.force_type)
                 it.when = capture_time(it.info, it.cls.device_code, self.settings)
                 it.quality, it.bonus = self._quality(it.cls)
                 self._plan_quality(it)
-            except (ProbeError, OSError, ValueError) as e:
+            except Exception as e:              # ProbeError, OSError, odd data: only this file is left out
                 it.result = FileResult(it.src, it.rel, in_size=it.stat.st_size, status=ST_FAILED,
                                        notes=[f"无法读取：{e}"])
                 rep.error(f"{it.rel}: 无法读取（{e}）")
@@ -544,24 +550,50 @@ class BatchRunner:
                 it.result = self._encode_one(it, idx, len(to_encode), manifest)
             except KeyboardInterrupt:
                 self.cancel.cancel()
-                out = self.out_dir / it.out_rel
-                tmp = out.with_name(out.stem + ".partial" + out.suffix)
-                if tmp.exists():
-                    try:
-                        tmp.unlink()
-                    except OSError:
-                        pass
+                self._drop_partial(it)
                 it.result = FileResult(it.src, it.rel, status=ST_CANCELLED, in_size=it.stat.st_size)
+            except Exception as e:              # whatever goes wrong with one file, the others go on
+                it.result = self._failed(it, idx, manifest, e)
             if it.result.status == ST_CANCELLED:
                 cancelled = True
                 rep.warning("已停止，未完成的文件已删除。")
                 break
+        if manifest.save_error:
+            try:
+                manifest.save()
+            except OSError as e:
+                rep.warning(f"完成记录没能写入 {manifest.path}，下次可能会重新压这些文件：{e}")
         results = [it.result for it in items if it.result is not None]
         summary = BatchSummary(results, 0, out_dir, history_csv=self.history.csv_path, cancelled=cancelled,
                                input_dir=in_dir, totals=manifest.totals(out_dir), test_mode=bool(opt.test_seconds))
         self._log_summary(summary)
         rep.emit(BatchFinished(summary))
         return summary
+
+    def _drop_partial(self, it: Item):
+        out = self.out_dir / it.out_rel
+        try:
+            out.with_name(out.stem + ".partial" + out.suffix).unlink()
+        except OSError:                         # usually: there is none
+            pass
+
+    def _failed(self, it: Item, idx: int, manifest: Manifest, e: Exception) -> FileResult:
+        """An error nothing else handled (output locked, disk full ...): the file counts as failed."""
+        self._drop_partial(it)
+        why = str(e) or type(e).__name__
+        self.rep.error(f"  失败：{why}")
+        res = FileResult(it.src, it.rel, output=self.out_dir / it.out_rel, out_name=Path(it.out_rel).name,
+                         in_size=it.stat.st_size, status=ST_FAILED, notes=[f"失败：{why}"])
+        if not self.opt.test_seconds:
+            manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, FAILED, self.settings_key)
+        self.rep.emit(FileFinished(idx, res))
+        return res
+
+    def _set_times(self, it: Item, path: Path):
+        try:
+            metadata.set_file_times(path, it.stat)
+        except OSError as e:
+            self.rep.warning(f"  没能写入文件时间：{e}")
 
     # ------------------------------------------------------------------ names
     def _assign_names(self, items: List[Item], manifest: Manifest, out_dir: Path):
@@ -576,7 +608,7 @@ class BatchRunner:
                 s: Set[str] = set()
                 for rel in manifest.reserved_outputs():
                     pd, _, name = rel.rpartition("/")
-                    if pd == d:
+                    if pd == d.lower():         # reserved_outputs() is lower-case
                         s.add(Path(name).stem)
                 if not self.opt.test_seconds:   # test outputs may overwrite earlier test outputs
                     folder = out_dir / d if d else out_dir
@@ -729,7 +761,9 @@ class BatchRunner:
                    "-progress", "pipe:1", "-y"]
             if reuse_ is not None:
                 # the chosen whole-file trial already is the video: copy it, take audio and metadata from the source
-                cmd += ["-i", str(reuse_), "-noautorotate", "-i", str(it.src), "-map", "0:v:0"]
+                # (the trial has no audio and starts at 0: put back the delay of video that starts after the audio)
+                delay = ["-itsoffset", f"{info.video_delay:.6f}"] if info.video_delay > 0 else []
+                cmd += [*delay, "-i", str(reuse_), "-noautorotate", "-i", str(it.src), "-map", "0:v:0"]
                 cmd += [m.replace("0:", "1:", 1) if m.startswith("0:") else m for m in a_maps]
                 cmd += ["-c:v", "copy"] + a_args + ["-map_metadata", "1", "-metadata", f"comment={comment}"]
             else:
@@ -791,17 +825,26 @@ class BatchRunner:
                 rep.warning(f"  ExifTool 补写元数据失败：{e}")
                 res.notes.append(f"ExifTool 失败：{e}")
         os.replace(tmp_path, out_path)
-        metadata.set_file_times(out_path, it.stat)
         res.seconds = monotonic() - t0
 
-        # ---- checks ----
-        self._verify(it, out_path, expect, res)
-        if search is not None or it.pred is not None:
-            new_q = self._full_check(it, out_path, res, check)
-            if new_q is not None:
-                self._reencode(it, idx, q, new_q, make_cmd(new_q, None), tmp_path, out_path, comment, expect,
-                               res, check)
-            self._eye_shots(it, out_path, check)
+        # ---- checks: the file is complete from here on, stopping keeps it ----
+        try:
+            self._set_times(it, out_path)
+            self._verify(it, out_path, expect, res)
+            if search is not None or it.pred is not None:
+                new_q = self._full_check(it, out_path, res, check)
+                if new_q is not None:
+                    self._reencode(it, idx, q, new_q, make_cmd(new_q, None), tmp_path, out_path, comment, expect,
+                                   res, check)
+                self._eye_shots(it, out_path, check)
+        except KeyboardInterrupt:
+            self.cancel.cancel()
+            self._drop_partial(it)
+            rep.info("  已停止：跳过剩下的检查（这个文件已经压完，保留）")
+        except Exception as e:                  # a failed check does not make the finished file a failure
+            self._drop_partial(it)
+            rep.warning(f"  检查没有做完，文件已保留：{e}")
+            res.notes.append(f"检查没有做完：{e}")
 
         out_size = out_path.stat().st_size
         in_size = it.stat.st_size
@@ -869,7 +912,7 @@ class BatchRunner:
             if tmp_path.exists():
                 tmp_path.unlink()
             raise
-        metadata.set_file_times(out_path, it.stat)
+        self._set_times(it, out_path)
 
     def _copy_one(self, it: Item, idx: int, total: int, manifest: Manifest) -> FileResult:
         """Source already efficient: copy it unchanged (no re-encode, no quality loss)."""
@@ -985,7 +1028,7 @@ class BatchRunner:
         v_args = [str(a).format(q=q, gop=gop) for a in self.v_template]
         for i, g in enumerate(segs):
             if self.cancel.cancelled:
-                raise KeyboardInterrupt
+                raise Cancelled()
             if known and g.kind in known:
                 results.append(known[g.kind])
                 continue
@@ -1164,8 +1207,16 @@ class BatchRunner:
             if e:
                 rep.warning(f"  ExifTool 补写元数据失败：{e}")
                 res.notes.append(f"ExifTool 失败：{e}")
-        os.replace(tmp_path, out_path)
-        metadata.set_file_times(out_path, it.stat)
+        try:
+            os.replace(tmp_path, out_path)
+        except OSError as e:                    # the first output is open in a player ...
+            self._drop_partial(it)
+            msg = f"降档重压后无法替换文件，保留 {w} {q0} 的文件：{e}"
+            rep.warning(f"  {msg}")
+            res.notes.append(msg)
+            check["steps_applied"] = 0
+            return
+        self._set_times(it, out_path)
         self._verify(it, out_path, expect, res)
         res.seconds += monotonic() - t0
         res.quality, res.encoder = q, self._label(q)
@@ -1292,13 +1343,16 @@ class BatchRunner:
                         eta = (expect - done) / sx
                     self.rep.emit(FileProgress(idx, frac, speed, fps, eta))
             proc.wait()
-        except KeyboardInterrupt:
+        except BaseException:                   # Ctrl+C, or a listener that failed: never leave FFmpeg running
             proc.kill()
             proc.wait()
             raise
         finally:
             self._proc = None
         reader.join(timeout=5)
+        proc.stdout.close()
+        if not reader.is_alive():
+            proc.stderr.close()
         return proc.returncode, "".join(err_lines)
 
     # ------------------------------------------------------------------ checks
@@ -1306,7 +1360,7 @@ class BatchRunner:
         rep, info = self.rep, it.info
         try:
             data = ffprobe_json(self.tools.ffprobe, out_path)
-        except ProbeError as e:
+        except (ProbeError, OSError, RuntimeError) as e:
             rep.warning(f"  无法读取输出文件做检查：{e}")
             res.notes.append("输出无法 ffprobe")
             return

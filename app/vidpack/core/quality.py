@@ -383,15 +383,22 @@ def complexity_windows(ffprobe: str, path: Path, stream_index: int, duration: fl
     """(start second, compressed bytes) of every `window`-second span, from packet sizes only
     (no decoding). More bytes at the same source settings = more detail / motion."""
     r = run(cancel=cancel, cmd=[ffprobe, "-v", "error", "-select_streams", str(stream_index), "-show_entries",
-             "packet=pts_time,dts_time,size", "-of", "csv=p=0", str(path)], timeout=600)
+             "packet=pts_time,dts_time,size:format=start_time", "-of", "csv=p=0", str(path)], timeout=600)
+    lines = [line.split(",") for line in (r.stdout or "").splitlines()]
+    start = 0.0                # -ss counts from the container start (camera .MTS files do not start at 0)
+    for parts in lines:
+        if len(parts) == 1:
+            try:
+                start = float(parts[0])
+            except ValueError:
+                pass
     per_sec: Dict[int, int] = {}
-    for line in (r.stdout or "").splitlines():
-        parts = line.split(",")
+    for parts in lines:
         if len(parts) < 3:
             continue
         t = parts[0] if parts[0] not in ("", "N/A") else parts[1]
         try:
-            sec, size = int(float(t)), int(parts[2])
+            sec, size = int(float(t) - start), int(parts[2])
         except ValueError:
             continue
         per_sec[sec] = per_sec.get(sec, 0) + size

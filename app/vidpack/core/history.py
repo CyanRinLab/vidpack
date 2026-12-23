@@ -327,8 +327,12 @@ class ErrorLogSink:
             self.current = str(ev.source)
             return
         if isinstance(ev, LogEvent) and ev.level in (WARNING, ERROR):
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             msg = re.sub(r"\s+", " ", ev.message.strip())
             where = f" [{self.current}]" if self.current and self.current not in msg else ""
-            with open(self.path, "a", encoding="utf-8") as fh:
-                fh.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {'错误' if ev.level == ERROR else '警告'}{where} {msg}\n")
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.path, "a", encoding="utf-8") as fh:
+                    fh.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} "
+                             f"{'错误' if ev.level == ERROR else '警告'}{where} {msg}\n")
+            except OSError:
+                pass                      # the message is on screen; a log problem must not stop the batch

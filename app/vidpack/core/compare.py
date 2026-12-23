@@ -89,8 +89,9 @@ def shots(ffmpeg: str, original: Path, encoded: Path, times: Sequence[float], ou
     for t in times:
         t = round(max(0.0, float(t)), 3)
         pre = max(0.0, t - 3)
-        inputs = ["-copyts", "-ss", f"{pre:.3f}", "-i", str(original),
-                  "-copyts", "-ss", f"{pre:.3f}", "-i", str(encoded)]
+        # -start_at_zero: t counts from each file's own start (camera .MTS files do not start at 0)
+        inputs = ["-copyts", "-start_at_zero", "-ss", f"{pre:.3f}", "-i", str(original),
+                  "-ss", f"{pre:.3f}", "-i", str(encoded)]
         sel = f"select='gte(t\\,{t})'"
         crop = f"crop='min({CROP_W},iw)':'min({CROP_H},ih)':(iw-ow)/2:(ih-oh)/2"
         tl = time_label(t).replace(":", "m") + "s"

@@ -129,7 +129,7 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         console(LogEvent(WARNING, "已停止。"))
         return 130
-    except (FileNotFoundError, ValueError, RuntimeError, ConfigError) as e:
+    except (OSError, ValueError, RuntimeError, ConfigError) as e:
         console(LogEvent(ERROR, str(e)))
         return 2
     if summary.cancelled:

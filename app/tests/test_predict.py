@@ -108,7 +108,8 @@ class TestPredict(unittest.TestCase):
         tools = SimpleNamespace(ffmpeg="ffmpeg", ffprobe="ffprobe", exiftool=None, ffmpeg_version=self.ffmpeg_version)
         self.cancel = CancelToken()
         rep = Reporter(lambda e: self.log.append(getattr(e, "message", "")))
-        runner = make_runner(JobOptions(input_dir=self.src, output_dir=self.out, **opts), self.settings,
+        opts = dict(dict(input_dir=self.src, output_dir=self.out), **opts)
+        runner = make_runner(JobOptions(**opts), self.settings,
                              self.presets, tools, rep, self.cancel)
         return runner.run()
 

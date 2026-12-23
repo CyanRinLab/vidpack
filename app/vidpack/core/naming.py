@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Iterable, List, Optional, Set
+from typing import Dict, Optional, Set
 
 from .probe import MediaInfo
 
@@ -57,6 +57,16 @@ def _with_offset(dt: datetime, offset_text) -> datetime:
     return dt.replace(tzinfo=probe.tzinfo) if probe and probe.tzinfo else dt
 
 
+def _local_time(seconds: float) -> datetime:
+    """Unix seconds -> local time. Windows cannot convert times around or before 1970 (files unpacked
+    without a date): those use this computer's current UTC offset."""
+    utc = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds)
+    try:
+        return utc.astimezone()
+    except (OSError, OverflowError, ValueError):
+        return utc.astimezone(datetime.now().astimezone().tzinfo)
+
+
 def capture_time(info: MediaInfo, device_code: str = "", settings: Optional[Dict] = None) -> CaptureTime:
     settings = settings or {}
 
@@ -88,7 +98,7 @@ def capture_time(info: MediaInfo, device_code: str = "", settings: Optional[Dict
         return CaptureTime(loc.replace(tzinfo=None), loc, "creation_time（UTC→本地）")
 
     # 4) File modification time
-    loc = datetime.fromtimestamp(info.mtime).astimezone()
+    loc = _local_time(info.mtime)
     return CaptureTime(loc.replace(tzinfo=None), loc, "文件修改时间")
 
 

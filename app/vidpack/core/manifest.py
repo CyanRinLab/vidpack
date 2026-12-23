@@ -25,17 +25,26 @@ class Manifest:
     def __init__(self, output_dir: Path):
         self.path = output_dir / MANIFEST_NAME
         self.entries: Dict[str, dict] = {}
+        self.problem = ""                 # the file was damaged: what happened to it
+        self.save_error = ""              # the last save failed (entries are still kept in memory)
         if self.path.exists():
             try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-                self.entries = data.get("entries", {})
-            except (OSError, json.JSONDecodeError):
-                # Keep a copy of the unreadable file instead of silently losing history
+                raw = self.path.read_bytes()
+            except OSError as e:          # locked, no permission: going on would overwrite the record
+                raise RuntimeError(f"无法读取完成记录 {self.path}：{e}")
+            try:
+                entries = json.loads(raw.decode("utf-8"))["entries"]
+                if not isinstance(entries, dict) or not all(isinstance(e, dict) for e in entries.values()):
+                    raise ValueError("entries")
+                self.entries = entries
+            except (ValueError, KeyError, TypeError):
+                # Keep the damaged file under another name instead of silently losing history
                 backup = self.path.with_suffix(f".broken_{datetime.now():%Y%m%d_%H%M%S}.json")
                 try:
                     self.path.replace(backup)
-                except OSError:
-                    pass
+                except OSError as e:
+                    raise RuntimeError(f"完成记录 {self.path} 已损坏，也无法改名备份：{e}")
+                self.problem = f"完成记录已损坏，已改名为 {backup.name}；之前压完的文件会重新压缩"
 
     @staticmethod
     def key(rel_source: str) -> str:
@@ -89,7 +98,11 @@ class Manifest:
         if extra:
             entry.update(extra)
         self.entries[self.key(rel_source)] = entry
-        self.save()
+        try:
+            self.save()
+            self.save_error = ""
+        except OSError as e:              # locked by another program: the next save writes this entry too
+            self.save_error = str(e)
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)

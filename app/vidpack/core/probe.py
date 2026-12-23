@@ -62,6 +62,7 @@ class MediaInfo:
     exif: Dict[str, Any] = field(default_factory=dict)
     frame_side_data: List[dict] = field(default_factory=list)
     bit_rate: int = 0                    # container bit rate, bits/s
+    start: float = 0.0                   # container start time: the earliest stream
 
     # ---- tag lookup ----
     def ff_tag(self, *names: str) -> str:
@@ -90,6 +91,11 @@ class MediaInfo:
     @property
     def fps(self) -> float:
         return parse_rate(self.video.get("avg_frame_rate")) or parse_rate(self.video.get("r_frame_rate")) or 30.0
+
+    @property
+    def video_delay(self) -> float:
+        """Seconds the video starts after the earliest stream (audio that begins first)."""
+        return max(0.0, to_float(self.video.get("start_time")) - self.start)
 
     @property
     def is_vfr(self) -> bool:
@@ -178,6 +184,7 @@ def probe_file(path: Path, ffprobe: str, exiftool: Optional[ExifTool] = None) ->
         video=v,
         audio=[s for s in streams if s.get("codec_type") == "audio"],
         bit_rate=int(to_float(data.get("format", {}).get("bit_rate"))),
+        start=to_float(data.get("format", {}).get("start_time")),
     )
     # HDR10 mastering data may live only in the bitstream (SEI) -> read the first frame.
     if info.transfer in ("smpte2084", "arib-std-b67") and not (info.mastering and info.content_light):

@@ -62,6 +62,13 @@ def find_tool(name: str, configured: str = "", required: bool = True) -> Optiona
     return None
 
 
+class ToolTimeout(RuntimeError):
+    """A tool ran longer than allowed and was killed."""
+
+    def __init__(self, cmd, timeout):
+        super().__init__(f"{Path(str(cmd[0])).stem} 超过 {timeout:g} 秒没有结束，已中止")
+
+
 class Cancelled(KeyboardInterrupt):
     """A run was stopped through a cancel token (GUI Stop button); handled like Ctrl+C."""
 
@@ -74,7 +81,10 @@ def run(cmd, cancel=None, **kw) -> subprocess.CompletedProcess:
     kw.setdefault("encoding", "utf-8")
     kw.setdefault("errors", "replace")
     if cancel is None:
-        return subprocess.run(cmd, creationflags=NO_WINDOW, **kw)
+        try:
+            return subprocess.run(cmd, creationflags=NO_WINDOW, **kw)
+        except subprocess.TimeoutExpired as e:
+            raise ToolTimeout(cmd, e.timeout) from None
     timeout = kw.pop("timeout", None)
     if kw.pop("capture_output"):
         kw["stdout"] = kw["stderr"] = subprocess.PIPE
@@ -89,7 +99,7 @@ def run(cmd, cancel=None, **kw) -> subprocess.CompletedProcess:
             if deadline and time.monotonic() > deadline:
                 proc.kill()
                 proc.communicate()
-                raise subprocess.TimeoutExpired(cmd, timeout)
+                raise ToolTimeout(cmd, timeout)
             try:
                 out, err = proc.communicate(timeout=0.2)   # retrying after a timeout loses no output
                 break

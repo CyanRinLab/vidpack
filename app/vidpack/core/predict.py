@@ -217,7 +217,7 @@ class PredictRunner(BatchRunner):
                     res.notes.append("未达标，用范围下限")
             else:
                 search, check = self._measure(it, idx, res)
-        except (RuntimeError, OSError, ValueError) as e:
+        except Exception as e:                     # only this file fails, the others go on
             res.status, res.quality, res.out_size = ST_FAILED, None, 0
             res.seconds = monotonic() - t0
             res.notes = [f"预测失败：{e}"]

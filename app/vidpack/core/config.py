@@ -75,11 +75,18 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
 
 def _read_json(path: Path) -> Dict[str, Any]:
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         raise ConfigError(f"找不到配置文件：{path}")
     except json.JSONDecodeError as e:
         raise ConfigError(f"{path.name} 格式错误（第 {e.lineno} 行）：{e.msg}")
+    except UnicodeDecodeError:
+        raise ConfigError(f"{path.name} 不是 UTF-8 编码，请用 UTF-8 重新保存")
+    except OSError as e:
+        raise ConfigError(f"无法读取 {path.name}：{e}")
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path.name} 格式错误：最外层应该是 {{ }}")
+    return data
 
 
 def load_presets(path: Optional[Path] = None) -> Dict[str, Any]:

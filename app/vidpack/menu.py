@@ -396,7 +396,7 @@ class Menu:
         print("正在读取视频信息……", flush=True)
         try:
             prep = self.s.prepare(state, origin)
-        except (FileNotFoundError, ValueError, RuntimeError, ConfigError) as e:
+        except (OSError, ValueError, RuntimeError, ConfigError) as e:
             print(self._c(ERROR, f"\n{e}"))
             self.ui.select("", [self.ui.q.Choice("返回主菜单", value="back")])
             return None
