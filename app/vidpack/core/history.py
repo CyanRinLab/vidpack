@@ -300,7 +300,7 @@ def _trial_text(t: Dict[str, Any]) -> str:
     """"31 未达标 [均匀1 95.10/92.00, 最暗 92.80/89.20, ...]"; without segments the old pooled form."""
     segs = t.get("segments") or []
     if not segs:
-        return f"{t['q']}:{t['vmaf_mean']:.2f}/{t['vmaf_low']:.2f}/{t['sample_bytes'] / 2**20:.1f}MB"
+        return f"{t['q']}:{t['vmaf_mean']:.2f}/{t['vmaf_low']:.2f}/{t['sample_bytes'] / 2**20:.1f}MiB"
     ok = "达标" if t.get("passed") else "未达标"
     return f"{t['q']} {ok} [" + ", ".join(f"{g['kind']} {g['vmaf_mean']:.2f}/{g['vmaf_low']:.2f}" for g in segs) + "]"
 

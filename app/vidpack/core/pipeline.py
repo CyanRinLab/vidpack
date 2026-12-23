@@ -146,11 +146,12 @@ def scan(input_dir: Path, exclude: Optional[Path] = None) -> List[Path]:
 
 
 def _fmt_mb(n: int) -> str:
-    return f"{n / 2**20:,.1f} MB"
+    """Every size shown or logged is in MiB / GiB (1024-based), labelled as such."""
+    return f"{n / 2**20:,.1f} MiB"
 
 
 def _fmt_gb(n: int) -> str:
-    return f"{n / 2**30:.2f} GB" if abs(n) >= 2**30 else f"{n / 2**20:,.1f} MB"
+    return f"{n / 2**30:.2f} GiB" if abs(n) >= 2**30 else _fmt_mb(n)
 
 
 LARGER_CHOICES = ("copy", "keep", "discard")

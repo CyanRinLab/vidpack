@@ -21,7 +21,7 @@ AUTO_KEYS = ("lo", "hi", "target_mean", "target_p5", "pct", "seg", "scale", "mod
 
 
 def fingerprint(path: Path, size: int, mtime_ns: int) -> Optional[str]:
-    """SHA-256 over size + modification time + the first and last 1 MB. None if unreadable."""
+    """SHA-256 over size + modification time + the first and last 1 MiB. None if unreadable."""
     h = hashlib.sha256(f"{size}|{mtime_ns}|".encode())
     try:
         with open(path, "rb") as fh:

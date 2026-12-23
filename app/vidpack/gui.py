@@ -41,7 +41,7 @@ def page_html() -> str:
 
 
 def _mb(n: int) -> str:
-    return f"{n / 1024 / 1024:,.1f} MB"
+    return f"{n / 2**20:,.1f} MiB"
 
 
 class Api:

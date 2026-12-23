@@ -295,6 +295,12 @@ class TestPredict(unittest.TestCase):
         count = lambda kind: len(s.history_table(30, kind)["rows"])
         self.assertEqual((count("all"), count("预测"), count("压缩")), (3, 2, 1))
 
+    def test_sizes_are_shown_in_mib(self):
+        from vidpack import gui
+        self.assertEqual(pipeline._fmt_mb(340_110_361), "324.4 MiB")
+        self.assertEqual(gui._mb(340_110_361), "324.4 MiB")
+        self.assertEqual((pipeline._fmt_gb(2**20), pipeline._fmt_gb(3 * 2**30)), ("1.0 MiB", "3.00 GiB"))
+
     def test_audio_is_part_of_the_estimate(self):
         self.assertEqual(predict.parse_bitrate("320k"), 320_000)
         self.assertEqual(predict.track_bitrate({"codec_name": "aac", "bit_rate": "256000"}), 256_000)

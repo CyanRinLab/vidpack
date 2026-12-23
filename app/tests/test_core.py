@@ -561,7 +561,7 @@ class TestAutoCQ(unittest.TestCase):
             with open(h.csv_path, encoding="utf-8-sig", newline="") as fh:
                 csv_rows = list(_csv.reader(fh))
             self.assertEqual(len(csv_rows) - 1, len(h.rows()))                         # same records in both
-            self.assertIn("29:96.00/91.00/1.0MB", csv_rows[1])
+            self.assertIn("29:96.00/91.00/1.0MiB", csv_rows[1])
             self.assertEqual(sorted(p.name for p in h.dir.iterdir()), ["vidpack_history.csv", "vidpack_history.sqlite"])
 
     def test_source_bpp_and_efficient_rule(self):
