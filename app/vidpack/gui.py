@@ -22,7 +22,7 @@ from typing import Any, Dict, Optional
 from . import __version__, options
 from .app import ORIGIN, Prepared, Session
 from .core.config import ConfigError
-from .core.events import (ST_FAILED, ST_LARGER, ST_OK, ST_SKIPPED, FileFinished, FileProgress, FileStarted,
+from .core.events import (ST_CHECK, ST_FAILED, ST_LARGER, ST_OK, ST_SKIPPED, FileFinished, FileProgress, FileStarted,
                           LogEvent)
 from .core.tools import ToolNotFound
 
@@ -282,7 +282,7 @@ class Api:
         n, all_in, all_out = s.totals
         return {"error": error, "cancelled": s.cancelled, "output_dir": str(s.output_dir),
                 "counts": {"ok": s.count(ST_OK), "larger": s.count(ST_LARGER), "skipped": s.count(ST_SKIPPED),
-                           "failed": s.count(ST_FAILED)},
+                           "failed": s.count(ST_FAILED), "check": s.count(ST_CHECK)},
                 "this_run": {"in": _mb(tin), "out": _mb(tout), "saved": _mb(tin - tout),
                              "pct": f"{(1 - tout / tin):.0%}" if tin else ""},
                 "all": {"files": n, "in": _mb(all_in), "out": _mb(all_out),

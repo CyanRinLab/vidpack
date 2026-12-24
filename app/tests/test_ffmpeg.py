@@ -77,7 +77,7 @@ class TestRealFFmpeg(unittest.TestCase):
                   "-c:a", "pcm_s16le")
         r = self.compress(larger="keep").results[0]
         out = self.probe(r.output)
-        self.assertEqual((r.hdr_type, r.notes), ("HLG", []))
+        self.assertEqual((r.hdr_type, r.notes), ("HLG", ["色度 4:2:2 → 4:2:0"]))
         self.assertEqual([out.color(k) for k in ("color_primaries", "color_transfer", "color_space")],
                          ["bt2020", "arib-std-b67", "bt2020nc"])
         self.assertEqual((out.pix_fmt, out.audio[0]["codec_name"]), ("yuv420p10le", "aac"))

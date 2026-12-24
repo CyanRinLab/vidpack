@@ -373,7 +373,7 @@ async function stopRun() {
 }
 
 function statusClass(s) {
-  return s === "成功" ? "ok" : s === "失败" ? "err" : s === "跳过" ? "" : "warn";
+  return s === "成功" ? "ok" : s === "失败" || s === "成品检查失败" ? "err" : s === "跳过" ? "" : "warn";
 }
 
 function resultsTable(results, predict) {
@@ -406,8 +406,9 @@ function doneCard(d) {
   return h("div", {},
     d.cancelled ? h("div", { class: "notice warning", text: "已中途停止：未完成的文件已删除，下次从这里继续。" }) : null,
     d.error ? h("div", { class: "notice error", text: `出错：${d.error}` }) : null,
+    c.check ? h("div", { class: "notice error", text: `有 ${c.check} 个文件没通过成品检查，没有用压缩版。原因见下面的日志。` }) : null,
     h("div", { class: "stats-grid", style: "margin-bottom:16px" },
-      box("文件", `${c.ok} 成功`, `比原文件大 ${c.larger}，跳过 ${c.skipped}，失败 ${c.failed}`),
+      box("文件", `${c.ok} 成功`, `比原文件大 ${c.larger}，跳过 ${c.skipped}，失败 ${c.failed}` + (c.check ? `，成品检查失败 ${c.check}` : "")),
       box("本次节省", d.this_run.saved, `${d.this_run.in} → ${d.this_run.out}（${d.this_run.pct}）`),
       box("输出文件夹累计", `${d.all.files} 个`, `${d.all.in} → ${d.all.out}（节省 ${d.all.pct}）`)),
     h("div", { class: "row", style: "margin-bottom:16px" },

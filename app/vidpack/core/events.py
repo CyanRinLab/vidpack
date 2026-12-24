@@ -60,6 +60,7 @@ class BatchFinished(Event):
 
 # Status values (also used in the CSV report)
 ST_OK, ST_SKIPPED, ST_FAILED, ST_LARGER, ST_CANCELLED = "成功", "跳过", "失败", "比原文件大", "已取消"
+ST_CHECK = "成品检查失败"               # encoded, but the result was not acceptable
 
 
 @dataclass

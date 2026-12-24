@@ -113,7 +113,7 @@ class PredictRunner(BatchRunner):
     def describe_q(self, it: Item) -> str:
         w = self.q_word
         if it.q_plan == "copy":
-            return f"会被跳过：{it.efficient}"
+            return f"会被跳过：{it.copy_reason}"
         if it.q_plan == "hdr":
             return f"HDR 不预测，预设 {w} {it.quality}"
         if it.q_plan == "short":
@@ -246,7 +246,7 @@ class PredictRunner(BatchRunner):
         res.status = ST_SKIPPED
         if it.q_plan == "copy":
             res.q_note, res.out_size = "会被跳过", it.stat.st_size
-            res.notes.append(f"{it.efficient}，压缩时直接复制原片")
+            res.notes.append(f"{it.copy_reason}，压缩时直接复制原片")
         else:
             res.quality = it.quality
             res.q_note = "HDR 不预测" if it.q_plan == "hdr" else "短于阈值，不预测"
@@ -315,7 +315,7 @@ class PredictRunner(BatchRunner):
         """What the audio will take: copied tracks at their own bit rate, converted ones at the preset's."""
         fallback = parse_bitrate(self.presets.get("audio", {}).get("fallback_bitrate", "320k"))
         bps = sum(track_bitrate(s) if action == "copy" else fallback
-                  for s, _, _, action in self._audio_plan(info) if action != "skip")
+                  for s, _, _, action in self._audio_plan(info) if action in ("copy", "encode"))
         return round(bps * info.duration / 8)
 
     # ---- report

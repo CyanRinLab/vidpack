@@ -1,6 +1,7 @@
 """Batch pipeline: scan -> probe -> classify -> name -> encode -> metadata -> verify -> report."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -12,24 +13,29 @@ from pathlib import Path, PurePosixPath
 from time import monotonic
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .. import __version__
+from .. import __version__, verify
 from . import backends, compare, metadata, quality
 from .classify import Classification, classify
 from .config import default_paths, load_presets, load_settings, logs_dir
-from .events import (ERROR, WARNING, ST_CANCELLED, ST_FAILED, ST_LARGER, ST_OK, ST_SKIPPED, BatchFinished, BatchPlanned,
-                     BatchSummary, CancelToken, Event, FileFinished, FileProgress, FileResult, FileStarted,
+from .events import (ERROR, WARNING, ST_CANCELLED, ST_CHECK, ST_FAILED, ST_LARGER, ST_OK, ST_SKIPPED, BatchFinished,
+                     BatchPlanned, BatchSummary, CancelToken, Event, FileFinished, FileProgress, FileResult, FileStarted,
                      LogEvent, Reporter)
 from .exiftool import ExifTool
 from .filters import FilterChain
 from .history import MODE_DEFAULT, MODE_EXACT, ErrorLogSink, History, class_key, gpu_info, iso_band, read_iso, res_class
 from .identity import fingerprint, settings_hash
-from .manifest import DISCARDED_LARGER, DONE, FAILED, Manifest
+from .manifest import CHECK_FAILED, DISCARDED_LARGER, DONE, FAILED, Manifest
 from .naming import CaptureTime, capture_time, dedupe, render_name
-from .probe import MediaInfo, ProbeError, ffprobe_json, first_video_stream, probe_file, to_float
+from .probe import MediaInfo, ProbeError, probe_file, to_float
 from .tools import NO_WINDOW, Tools, find_tools, run as run_tool, Cancelled
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".mts", ".m2ts", ".mxf", ".wmv", ".webm", ".3gp"}
 CONTAINER_FORMAT = {"mp4": "mp4", "mov": "mov"}
+FAILED_DIR = "failed"                  # in logs/: outputs that failed their check
+
+
+class SourceProblem(RuntimeError):
+    """The original is damaged, or changed while it was being used: no output, and no copy of it either."""
 
 
 @dataclass
@@ -58,6 +64,7 @@ class JobOptions:
     predict_only: bool = False            # only find the CQ, write no output (core/predict.py)
     exact_predict: bool = False           # prediction: also the whole-file check on a temporary encode
     force_predict: bool = False           # prediction: measure again even when an earlier one still fits
+    verify: bool = True                   # decode every finished file completely and compare it with the original
 
 
 @dataclass
@@ -94,9 +101,16 @@ class Item:
     class_key: str = ""
     bpp: Optional[float] = None          # source bits per pixel per frame
     efficient: str = ""                  # "源已高效" reason when the source would be copied as is
+    odd: str = ""                        # reason when the width or height is odd: cannot be encoded unchanged
     pred: Optional[Prediction] = None    # auto: use this earlier prediction instead of searching
     fingerprint: Optional[str] = None    # see core/identity.py
     settings_hash: str = ""
+    decoded: Optional[verify.Decoded] = None   # the original, decoded completely (before the encode)
+
+    @property
+    def copy_reason(self) -> str:
+        """Why the original is copied instead of encoded."""
+        return self.odd or self.efficient
 
 
 @dataclass
@@ -133,16 +147,37 @@ def default_output_dir(input_dir: Path, settings: Dict) -> Path:
 def scan(input_dir: Path, exclude: Optional[Path] = None) -> List[Path]:
     """All videos under input_dir (recursive), sorted by relative path. Skips the output folder."""
     out: List[Path] = []
-    exclude_res = exclude.resolve() if exclude else None
     for root, dirs, files in os.walk(input_dir):
         rp = Path(root)
         dirs[:] = sorted(d for d in dirs
-                         if not d.startswith(".") and (exclude_res is None or (rp / d).resolve() != exclude_res))
+                         if not d.startswith(".") and not (exclude and same_folder(rp / d, exclude)))
         for f in files:
             p = rp / f
             if p.suffix.lower() in VIDEO_EXTS and ".partial." not in f.lower() and not f.startswith("._"):
                 out.append(p)
     return sorted(out, key=lambda p: str(p.relative_to(input_dir)).lower())
+
+
+def same_folder(a: Path, b: Path) -> bool:
+    """The same folder on the disk, however the paths are written (junction, network path, drive letter ...)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:                         # one of them does not exist (yet)
+        return a.resolve() == b.resolve()
+
+
+def _identity(path: Path) -> Tuple[int, int, int, int]:
+    st = os.stat(path)
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _rename_new(src: Path, dst: Path):
+    """Rename, but never over an existing file (FileExistsError)."""
+    if os.name == "nt":
+        os.rename(src, dst)                 # Windows refuses by itself
+    else:
+        os.link(src, dst)
+        os.unlink(src)
 
 
 def _fmt_mb(n: int) -> str:
@@ -237,6 +272,8 @@ class BatchRunner:
         if self.efficient_mode not in EFFICIENT_CHOICES:
             raise ValueError(f"源已高效时的处理只能是 {' / '.join(EFFICIENT_CHOICES)}，现在是 {self.efficient_mode}")
         self._proc: Optional[subprocess.Popen] = None
+        self._partial: Optional[Path] = None    # the .partial file made by this run, nobody else's
+        self._own: Dict[Path, Tuple] = {}       # finished files of this run, to recognise them
 
     # ------------------------------------------------------------------ run
     def _resolve_dirs(self) -> Tuple[Path, Path]:
@@ -252,7 +289,7 @@ class BatchRunner:
         if not in_dir.is_dir():
             raise FileNotFoundError(f"输入文件夹不存在：{in_dir}")
         out_dir = Path(opt.output_dir).resolve() if opt.output_dir else fallback_out
-        if out_dir == in_dir:
+        if same_folder(out_dir, in_dir):
             raise ValueError("输出文件夹不能和输入文件夹相同")
         return in_dir, out_dir
 
@@ -287,6 +324,8 @@ class BatchRunner:
         sink = None
         if not opt.dry_run:
             out_dir.mkdir(parents=True, exist_ok=True)
+            if same_folder(out_dir, in_dir):          # again: it may not have existed before
+                raise ValueError("输出文件夹不能和输入文件夹相同")
             sink = ErrorLogSink(self.history.err_path)      # warnings / errors -> logs/vidpack_errors.log
             self.rep.subscribe(sink)
         try:
@@ -358,7 +397,10 @@ class BatchRunner:
         it.q_plan = "preset"
         it.bpp = source_bpp(info)
         it.efficient = self._efficient(info, it.bpp)
-        it.q_plan = quality_plan(bool(it.efficient and not self.opt.test_seconds), self.auto_on,
+        w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+        if w % 2 or h % 2:
+            it.odd = f"宽高是奇数（{w}x{h}），压缩会改变画面尺寸"
+        it.q_plan = quality_plan(bool(it.copy_reason and not self.opt.test_seconds), self.auto_on,
                                  cls.type, cls.base, info.duration, c["min_seconds"])
         if it.q_plan == "auto":
             if self._chosen_qs is None:
@@ -431,7 +473,7 @@ class BatchRunner:
         """Quality column of the preview: what this file will be encoded with."""
         c, w = self.auto_cfg, self.q_word
         if it.q_plan == "copy":
-            return f"不重压，直接复制原片：{it.efficient}"
+            return f"不重压，直接复制原片：{it.copy_reason}"
         if it.pred is not None:
             return f"{w} {it.pred.q}（使用预测结果，不再搜索）" + ("，整片校验" if c["full_check"] else "")
         if it.q_plan == "auto":
@@ -477,7 +519,8 @@ class BatchRunner:
             if manifest is not None and not opt.test_seconds:
                 done = manifest.is_done(rel, st.st_size, st.st_mtime_ns, out_dir, self.settings_key, opt.redo_changed)
                 if done:
-                    note = "之前已完成" if done.get("status") == DONE else "之前压完比原文件大，已丢弃"
+                    note = {DONE: "之前已完成", CHECK_FAILED: "之前成品检查失败，放的是原片；要重试就删掉它"
+                            }.get(done.get("status"), "之前压完比原文件大，已丢弃")
                     it.result = FileResult(f, rel, output=out_dir / done.get("output", ""),
                                            out_name=Path(done.get("output", "")).name, in_size=st.st_size,
                                            status=ST_SKIPPED, notes=[note])
@@ -493,6 +536,9 @@ class BatchRunner:
                 it.when = capture_time(it.info, it.cls.device_code, self.settings)
                 it.quality, it.bonus = self._quality(it.cls)
                 self._plan_quality(it)
+                if it.odd and opt.test_seconds:
+                    it.result = FileResult(it.src, it.rel, in_size=it.stat.st_size, status=ST_SKIPPED,
+                                           notes=[f"{it.odd}，正式运行会直接复制原片"])
             except Exception as e:              # ProbeError, OSError, odd data: only this file is left out
                 it.result = FileResult(it.src, it.rel, in_size=it.stat.st_size, status=ST_FAILED,
                                        notes=[f"无法读取：{e}"])
@@ -571,14 +617,93 @@ class BatchRunner:
         return summary
 
     def _drop_partial(self, it: Item):
-        out = self.out_dir / it.out_rel
+        """Delete the half-written file, only if this run made it."""
+        if self._partial is None:
+            return
         try:
-            out.with_name(out.stem + ".partial" + out.suffix).unlink()
-        except OSError:                         # usually: there is none
+            self._partial.unlink()
+        except OSError:                         # already gone
             pass
+        self._partial = None
+
+    def _claim(self, it: Item, out_path: Path) -> Path:
+        """Create the .partial file for out_path. Fails when there is one already: writing into it would
+        destroy somebody's file, or the original itself when it is a hard link to it."""
+        tmp = out_path.with_name(out_path.stem + ".partial" + out_path.suffix)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if same_folder(out_path.parent, it.src.parent):
+            raise RuntimeError(f"输出位置就是原片所在的文件夹，没有写入：{out_path.parent}")
+        try:
+            with open(tmp, "xb"):
+                pass
+        except FileExistsError:
+            try:
+                link = os.path.samefile(tmp, it.src)
+            except OSError:
+                link = False
+            raise RuntimeError(f"已经有 {tmp.name}" + ("，它是原片的硬链接（写它就等于写原片）" if link else "")
+                               + "，没有覆盖。请确认后移走或改名，再重新运行") from None
+        self._partial = tmp
+        return tmp
+
+    def _publish(self, it: Item, tmp: Path, out_path: Path) -> Path:
+        """Give a complete .partial file its final name; when a file has turned up there, the next free name."""
+        final = out_path
+        while True:
+            try:
+                _rename_new(tmp, final)
+                break
+            except FileExistsError:
+                names = {p.stem.lower() for p in out_path.parent.iterdir()}
+                final = out_path.with_name(dedupe(out_path.stem, names) + out_path.suffix)
+        self._partial = None
+        if final != out_path:
+            self.rep.warning(f"  {out_path.name} 已经存在，没有覆盖，改名为 {final.name}")
+            it.out_rel = (PurePosixPath(it.out_rel).parent / final.name).as_posix()
+        self._set_times(it, final)
+        self._own[final] = _identity(final)
+        return final
+
+    def _is_own(self, path: Path) -> bool:
+        """Is this still the file this run put there?"""
+        try:
+            return self._own.get(path) == _identity(path)
+        except OSError:
+            return False
+
+    # ------------------------------------------------------------------ the original
+    def _open_source(self, it: Item) -> str:
+        """Fingerprint of the original before the work starts. It must still be the file that was previewed."""
+        st = it.src.stat()
+        fp = fingerprint(it.src, st.st_size, st.st_mtime_ns)
+        if fp is None:
+            raise SourceProblem("无法读取原片")
+        if (st.st_size, st.st_mtime_ns) != (it.stat.st_size, it.stat.st_mtime_ns) \
+                or it.fingerprint not in (None, fp):
+            raise SourceProblem("原片和读取信息时不一样了，可能还在复制；等它复制完再运行")
+        it.fingerprint = fp
+        return fp
+
+    def _source_unchanged(self, it: Item):
+        try:
+            st = it.src.stat()
+            same = fingerprint(it.src, st.st_size, st.st_mtime_ns) == it.fingerprint
+        except OSError:
+            same = False
+        if not same:
+            raise SourceProblem("原片在压缩期间变了或读不到了（前后指纹不一致），成品作废")
+
+    def _check_source(self, it: Item) -> verify.Decoded:
+        """Decode the original completely; SourceProblem when it is damaged."""
+        audio = [s for s, _, _, action in self._audio_plan(it.info) if action in ("copy", "encode")]
+        d, problems = verify.check_source(self.tools.ffmpeg, self.tools.ffprobe, it.info, audio, self.cancel)
+        if problems:
+            raise SourceProblem("原片损坏：" + "；".join(problems))
+        self.rep.info(f"  原片检查：完整解码 {d.video.frames} 帧，没有错误（{d.seconds:.1f} 秒）")
+        return d
 
     def _failed(self, it: Item, idx: int, manifest: Manifest, e: Exception) -> FileResult:
-        """An error nothing else handled (output locked, disk full ...): the file counts as failed."""
+        """An error nothing else handled (output locked, disk full, damaged original ...): the file failed."""
         self._drop_partial(it)
         why = str(e) or type(e).__name__
         self.rep.error(f"  失败：{why}")
@@ -586,8 +711,30 @@ class BatchRunner:
                          in_size=it.stat.st_size, status=ST_FAILED, notes=[f"失败：{why}"])
         if not self.opt.test_seconds:
             manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, FAILED, self.settings_key)
+        if isinstance(e, SourceProblem):
+            self._record(it, res, None, None)
         self.rep.emit(FileFinished(idx, res))
         return res
+
+    def _copy_tags(self, it: Item, tmp_path: Path, comment: str, res: FileResult):
+        """ExifTool: tags of the original into the .partial file. A failure is only a warning; ExifTool's own
+        temporary file, which it leaves behind when it is killed, is removed if this run made it."""
+        meta_cfg = self.settings.get("metadata", {})
+        if not (self.et.available and meta_cfg.get("exiftool_copy", True)):
+            return
+        left = tmp_path.with_name(tmp_path.name + "_exiftool_tmp")
+        mine = not os.path.lexists(left)
+        try:
+            e = metadata.copy_tags(self.et, it.src, tmp_path, comment, meta_cfg.get("map_to_xmp", True))
+        finally:
+            if mine and left.exists():
+                try:
+                    left.unlink()
+                except OSError:
+                    pass
+        if e:
+            self.rep.warning(f"  ExifTool 补写元数据失败：{e}")
+            res.notes.append(f"ExifTool 失败：{e}")
 
     def _set_times(self, it: Item, path: Path):
         try:
@@ -601,7 +748,8 @@ class BatchRunner:
         ext = "." + self.container
         test_suffix = naming.get("test_suffix", "_test{n}s").format(n=self.opt.test_seconds) \
             if self.opt.test_seconds else ""
-        taken: Dict[str, Set[str]] = {}
+        taken: Dict[str, Set[str]] = {}         # per folder: names in use, on the disk or in the record
+        on_disk: Dict[str, Set[str]] = {}
 
         def taken_in(d: str) -> Set[str]:
             if d not in taken:
@@ -610,10 +758,9 @@ class BatchRunner:
                     pd, _, name = rel.rpartition("/")
                     if pd == d.lower():         # reserved_outputs() is lower-case
                         s.add(Path(name).stem)
-                if not self.opt.test_seconds:   # test outputs may overwrite earlier test outputs
-                    folder = out_dir / d if d else out_dir
-                    if folder.is_dir():
-                        s.update(p.stem.lower() for p in folder.iterdir() if p.is_file())
+                folder = out_dir / d if d else out_dir
+                on_disk[d] = {p.stem.lower() for p in folder.iterdir()} if folder.is_dir() else set()
+                s |= on_disk[d]
                 taken[d] = s
             return taken[d]
 
@@ -630,8 +777,8 @@ class BatchRunner:
             own = bool(it.prev) and it.prev.get("status") in (DONE, DISCARDED_LARGER)
             if prev and not self.opt.test_seconds and prev_dir in (d or ".",) \
                     and (prev_stem == base or prev_stem.startswith(base + "_")) \
-                    and (own or prev_stem.lower() not in names):
-                stem = prev_stem          # same source encoded before: keep its name
+                    and prev_stem.lower() not in on_disk[d] and (own or prev_stem.lower() not in names):
+                stem = prev_stem          # same source before, and its output is gone: use the name again
                 names.discard(stem.lower())
             else:
                 stem = dedupe(base, names)
@@ -645,8 +792,8 @@ class BatchRunner:
             return self._copy_one(it, idx, total, manifest)
         opt, rep, info, cls = self.opt, self.rep, it.info, it.cls
         out_path = self.out_dir / it.out_rel
-        tmp_path = out_path.with_name(out_path.stem + ".partial" + out_path.suffix)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._claim(it, out_path)       # refuse now, not after a long search ...
+        self._drop_partial(it)                     # ... but leave nothing behind while searching
         res = FileResult(it.src, it.rel, output=out_path, out_name=out_path.name, device=cls.device_code,
                          hdr_type=cls.type, in_size=it.stat.st_size)
         res.notes += cls.notes
@@ -661,7 +808,11 @@ class BatchRunner:
         # ---- audio: every track decided on its own ----
         a_cfg = self.presets.get("audio", {})
         a_maps, a_args, a_desc = [], [], []
+        dropped, subs, lost = verify.stream_plan(info, self.settings.get("streams", {}).get("drop", []))
         for s, name, tag, action in self._audio_plan(info):
+            if action == "bad":
+                lost.append(f"音轨 #{s.get('index')}（{name or tag or '未知编码'}）")
+                continue
             if action == "skip":
                 msg = f"跳过音轨 #{s.get('index')}（{name or tag or '未知编码'}，FFmpeg 无法处理"
                 msg += "，iPhone 空间音频）" if "apac" in (name, tag) else "）"
@@ -677,6 +828,10 @@ class BatchRunner:
                 a_args += [f"-c:a:{k}", a_cfg.get("fallback_codec", "aac"),
                            f"-b:a:{k}", a_cfg.get("fallback_bitrate", "320k")]
                 a_desc.append(f"{name}→{a_cfg.get('fallback_codec', 'aac').upper()} {a_cfg.get('fallback_bitrate')}")
+        n_audio = len(a_maps) // 2
+        for k, s in enumerate(subs):               # the other tracks that MP4 can hold
+            a_maps += ["-map", f"0:{s['index']}"]
+            a_args += [f"-c:s:{k}", "copy" if s.get("codec_name") == "mov_text" else "mov_text"]
 
         v = info.video
         desc = (f"{v.get('codec_name')} {v.get('width')}x{v.get('height')} {info.pix_fmt} {info.fps:.2f}fps "
@@ -687,6 +842,26 @@ class BatchRunner:
             rep.info(f"  {it.efficient}：正式运行会直接复制原片，快速测试照常压缩")
         for n in cls.notes:
             rep.info(f"  {n}")
+        changes = []
+        dropped = [d for d in dropped if d != verify.COVER_LABEL]     # known only when the output is there
+        if dropped:
+            changes.append(f"按清单丢弃：{'、'.join(dropped)}")
+        if info.bit_depth > verify.OUTPUT_BITS:
+            changes.append(f"位深 {info.bit_depth}-bit → {verify.OUTPUT_BITS}-bit")
+        if cls.chroma in ("422", "444"):
+            changes.append(f"色度 {':'.join(cls.chroma)} → 4:2:0")
+        for n in changes:
+            rep.info(f"  {n}")
+        res.notes += changes
+        self._open_source(it)
+        if not opt.test_seconds:
+            it.decoded = self._check_source(it)
+        if lost:
+            why = f"放不进成品、也不在丢弃清单里（settings.json 的 streams.drop）：{'、'.join(lost)}"
+            if not opt.test_seconds:
+                return self._check_failed(it, idx, manifest, res, [why], None, None, None)
+            rep.warning(f"  {why}；正式运行会判失败")
+            res.notes.append(f"{why}；正式运行会判失败")
         if cls.chroma in ("422", "444"):
             rep.info(f"  {cls.chroma} 素材 → 4:2:0 10-bit" + (f"，质量加成 {bonus:+d}" if it.q_plan != "auto" else
                                                              "（自动寻找时不用 4:2:2 加成）"))
@@ -786,6 +961,7 @@ class BatchRunner:
 
         expect = min(opt.test_seconds, info.duration) if opt.test_seconds and info.duration else info.duration
         t0 = monotonic()
+        self._claim(it, out_path)
         ok, err, cancelled = False, "", False
         try:
             code, err = self._run_ffmpeg(cmd, expect, idx)
@@ -795,11 +971,8 @@ class BatchRunner:
             cancelled = True
             self.cancel.cancel()
         finally:
-            if not ok and tmp_path.exists():
-                try:
-                    tmp_path.unlink()          # never leave a half-written file behind
-                except OSError:
-                    pass
+            if not ok:
+                self._drop_partial(it)         # never leave a half-written file behind
             if reuse is not None:
                 shutil.rmtree(reuse.parent, ignore_errors=True)
         if cancelled:
@@ -818,24 +991,24 @@ class BatchRunner:
             return res
 
         # ---- metadata (on the .partial file, so a final name always means a complete file) ----
-        meta_cfg = self.settings.get("metadata", {})
-        if self.et.available and meta_cfg.get("exiftool_copy", True):
-            e = metadata.copy_tags(self.et, it.src, tmp_path, comment, meta_cfg.get("map_to_xmp", True))
-            if e:
-                rep.warning(f"  ExifTool 补写元数据失败：{e}")
-                res.notes.append(f"ExifTool 失败：{e}")
-        os.replace(tmp_path, out_path)
+        self._copy_tags(it, tmp_path, comment, res)
         res.seconds = monotonic() - t0
 
-        # ---- checks: the file is complete from here on, stopping keeps it ----
+        # ---- only a file that passes gets its final name ----
+        problems = self._verify(it, tmp_path, expect, res, n_audio, len(subs))
+        if problems:
+            return self._check_failed(it, idx, manifest, res, problems, tmp_path, search, check)
+        self._source_unchanged(it)
+        out_path = self._publish(it, tmp_path, out_path)
+        res.output, res.out_name = out_path, out_path.name
+
+        # ---- picture quality: the file is complete from here on, stopping keeps it ----
         try:
-            self._set_times(it, out_path)
-            self._verify(it, out_path, expect, res)
             if search is not None or it.pred is not None:
                 new_q = self._full_check(it, out_path, res, check)
                 if new_q is not None:
-                    self._reencode(it, idx, q, new_q, make_cmd(new_q, None), tmp_path, out_path, comment, expect,
-                                   res, check)
+                    out_path = self._reencode(it, idx, q, new_q, make_cmd(new_q, None), out_path, comment, expect,
+                                              res, check, n_audio, len(subs))
                 self._eye_shots(it, out_path, check)
         except KeyboardInterrupt:
             self.cancel.cancel()
@@ -864,7 +1037,7 @@ class BatchRunner:
                 res.notes.append(f"输出不比原文件小，{hint}")
                 rep.warning(f"  输出不比原文件小，{hint}。")
             elif self.larger == "discard":
-                out_path.unlink()
+                self._remove_own(out_path)
                 res.notes.append("比原文件大，已丢弃")
                 rep.warning("  输出不比原文件小，已删除，下次不会再压它。")
                 status = DISCARDED_LARGER
@@ -873,9 +1046,10 @@ class BatchRunner:
                 new_rel = PurePosixPath(it.out_rel).with_suffix(it.src.suffix.lower()).as_posix()
                 new_path = self.out_dir / new_rel
                 try:
-                    out_path.unlink()
-                    self._copy_source(it, new_path)
-                except OSError as e:
+                    self._remove_own(out_path)
+                    new_path = self._copy_source(it, new_path)
+                except (OSError, RuntimeError) as e:
+                    self._drop_partial(it)
                     res.status = ST_FAILED
                     res.notes.append(f"压完更大，复制原片失败：{e}")
                     rep.error(f"  压完更大，复制原片失败：{e}")
@@ -884,7 +1058,7 @@ class BatchRunner:
                     self._record(it, res, search, check)
                     rep.emit(FileFinished(idx, res))
                     return res
-                it.out_rel, out_path = new_rel, new_path
+                it.out_rel, out_path = (PurePosixPath(new_rel).parent / new_path.name).as_posix(), new_path
                 res.output, res.out_name = new_path, new_path.name
                 out_size = res.out_size = new_path.stat().st_size
                 res.encoder, res.q_note = "直接复制", f"压完更大（{_fmt_mb(enc_size)}），已复制原片"
@@ -901,31 +1075,96 @@ class BatchRunner:
         rep.emit(FileFinished(idx, res))
         return res
 
-    def _copy_source(self, it: Item, out_path: Path):
-        """Copy the original unchanged to out_path (through a .partial name), keeping its file times."""
-        tmp_path = out_path.with_name(out_path.stem + ".partial" + out_path.suffix)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+    def _remove_own(self, path: Path):
+        if not self._is_own(path):
+            raise RuntimeError(f"{path.name} 已经不是刚才压出来的文件，没有删除")
+        path.unlink()
+
+    def _copy_source(self, it: Item, out_path: Path) -> Path:
+        """Copy the original unchanged to out_path (through a .partial name), keeping its file times.
+        Returns where it is: another name when out_path is taken by now."""
+        tmp_path = self._claim(it, out_path)
+        shutil.copyfile(it.src, tmp_path)
+        if not verify.same_bytes(it.src, tmp_path, self.cancel):
+            self._source_unchanged(it)
+            raise OSError("复制出来的文件和原片不一样")
+        self._source_unchanged(it)
+        return self._publish(it, tmp_path, out_path)
+
+    def _keep_failed(self, it: Item, bad: Path):
+        """Move an output that failed its check to logs/failed/, the latest one of each original only."""
+        key = hashlib.sha1(str(it.src).lower().encode("utf-8", "replace")).hexdigest()[:8]
+        folder = logs_dir(self.settings) / FAILED_DIR
+        dst = folder / f"{Path(it.out_rel).stem}_{key}{bad.suffix}"
         try:
-            shutil.copyfile(it.src, tmp_path)
-            os.replace(tmp_path, out_path)
-        except BaseException:
-            if tmp_path.exists():
-                tmp_path.unlink()
-            raise
-        self._set_times(it, out_path)
+            folder.mkdir(parents=True, exist_ok=True)
+            for old in folder.glob(f"*_{key}.*"):
+                old.unlink()
+            shutil.move(str(bad), str(dst))
+            self._partial = None
+            self.rep.info(f"  没通过检查的成品移到 {dst}（{_fmt_mb(dst.stat().st_size)}）")
+        except OSError as e:
+            self._drop_partial(it)
+            self.rep.warning(f"  没通过检查的成品移不到 {folder}，已删除：{e}")
+
+    def _failed_space(self) -> Tuple[int, int]:
+        """(files, bytes) in logs/failed/."""
+        try:
+            sizes = [p.stat().st_size for p in (logs_dir(self.settings) / FAILED_DIR).iterdir() if p.is_file()]
+        except OSError:
+            sizes = []
+        return len(sizes), sum(sizes)
+
+    def _check_failed(self, it: Item, idx: int, manifest: Manifest, res: FileResult, problems: List[str],
+                      bad: Optional[Path], search, check: Optional[Dict[str, Any]]) -> FileResult:
+        """The output is not acceptable: the original is copied instead (or nothing, with larger = discard)."""
+        rep, why = self.rep, "；".join(problems)
+        res.status = ST_CHECK
+        res.notes.append(f"{ST_CHECK}：{why}")
+        rep.error(f"  {ST_CHECK}：{why}")
+        if bad is not None:
+            self._keep_failed(it, bad)
+        status = FAILED                             # tried again next time
+        res.output, res.out_name = None, ""
+        if self.larger == "discard":
+            res.notes.append("没有输出")
+        else:
+            rel = PurePosixPath(it.out_rel).with_suffix(it.src.suffix.lower())
+            try:
+                path = self._copy_source(it, self.out_dir / rel)
+                it.out_rel = (rel.parent / path.name).as_posix()
+                res.output, res.out_name, res.out_size = path, path.name, path.stat().st_size
+                res.encoder, res.q_note, res.quality = "直接复制", f"{ST_CHECK}，已复制原片", None
+                res.notes.append("已复制原片")
+                rep.warning(f"  已改为复制原片：{path.name}")
+                status = CHECK_FAILED
+            except (OSError, RuntimeError) as e:
+                self._drop_partial(it)
+                res.notes.append(f"复制原片也失败：{e}")
+                rep.error(f"  复制原片也失败，没有输出：{e}")
+        manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, status, self.settings_key,
+                        {"reason": why})
+        self._record(it, res, search, check)
+        rep.emit(FileFinished(idx, res))
+        return res
 
     def _copy_one(self, it: Item, idx: int, total: int, manifest: Manifest) -> FileResult:
-        """Source already efficient: copy it unchanged (no re-encode, no quality loss)."""
+        """Source already efficient, or its size cannot be encoded: copy it unchanged."""
         rep = self.rep
+        q_note = "宽高是奇数，未重压" if it.odd else "源已高效，未重压"
         out_path = self.out_dir / it.out_rel
         res = FileResult(it.src, it.rel, output=out_path, out_name=out_path.name, device=it.cls.device_code,
                          hdr_type=it.cls.type, in_size=it.stat.st_size, encoder="直接复制",
-                         q_note="源已高效，未重压")
-        rep.emit(FileStarted(idx, total, it.src, out_path, f"{it.efficient} → 直接复制原片，不重压"))
+                         q_note=q_note)
+        rep.emit(FileStarted(idx, total, it.src, out_path, f"{it.copy_reason} → 直接复制原片，不重压"))
+        self._open_source(it)
+        it.decoded = self._check_source(it)
         t0 = monotonic()
         try:
-            self._copy_source(it, out_path)
+            out_path = self._copy_source(it, out_path)
+            res.output, res.out_name = out_path, out_path.name
         except OSError as e:
+            self._drop_partial(it)
             res.status = ST_FAILED
             res.notes.append(f"复制失败：{e}")
             rep.error(f"  复制失败：{e}")
@@ -935,7 +1174,7 @@ class BatchRunner:
             return res
         res.seconds = monotonic() - t0
         res.out_size = out_path.stat().st_size
-        res.notes.append("源已高效，未重压")
+        res.notes.append(it.odd + "，直接复制原片" if it.odd else q_note)
         rep.success(f"  已复制，用时 {_fmt_time(res.seconds)}：{_fmt_mb(res.out_size)}（原片，未重压）")
         manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, DONE, self.settings_key,
                         {"encoder": "copy", "type": it.cls.type, "in_size": it.stat.st_size,
@@ -945,15 +1184,17 @@ class BatchRunner:
         return res
 
     def _audio_plan(self, info: MediaInfo) -> List[Tuple[Dict[str, Any], str, str, str]]:
-        """Every audio track: (stream, codec name, codec tag, skip | copy | encode)."""
+        """Every audio track: (stream, codec name, codec tag, skip | bad | copy | encode).
+        skip = listed in settings.json audio.skip_codecs; bad = FFmpeg does not know the codec."""
         copy_codecs = set(self.presets.get("audio", {}).get("copy_codecs", []))
         skip = {c.lower() for c in self.settings.get("audio", {}).get("skip_codecs", [])}
         out = []
         for s in info.audio:
             name = (s.get("codec_name") or "").lower()
             tag = (s.get("codec_tag_string") or "").lower()
-            bad = not name or name == "none" or name in skip or tag in skip
-            out.append((s, name, tag, "skip" if bad else "copy" if name in copy_codecs else "encode"))
+            action = ("skip" if name in skip or tag in skip else "bad" if name in ("", "none", "unknown")
+                      else "copy" if name in copy_codecs else "encode")
+            out.append((s, name, tag, action))
         return out
 
     # ------------------------------------------------------------------ automatic CQ
@@ -1176,11 +1417,25 @@ class BatchRunner:
                  + ("" if self.opt.predict_only else "，完整重压一次，之后不再校验"))
         return down.q
 
-    def _reencode(self, it: Item, idx: int, q0: int, q: int, cmd: List[str], tmp_path: Path, out_path: Path,
-                  comment: str, expect: float, res: FileResult, check: Dict[str, Any]):
-        """Encode the whole file again at q; replace the first output only when this one is complete."""
+    def _reencode(self, it: Item, idx: int, q0: int, q: int, cmd: List[str], out_path: Path, comment: str,
+                  expect: float, res: FileResult, check: Dict[str, Any], n_audio: int, n_subs: int) -> Path:
+        """Encode the whole file again at q; replace the first output only when this one passes its check.
+        Returns the file that counts now."""
         rep, w = self.rep, self.q_word
         t0 = monotonic()
+
+        def keep(why: str) -> Path:
+            self._drop_partial(it)
+            msg = f"{why}，保留 {w} {q0} 的文件"
+            rep.warning(f"  {msg}")
+            res.notes.append(msg)
+            check["steps_applied"] = 0
+            return out_path
+
+        try:
+            tmp_path = self._claim(it, out_path)
+        except (OSError, RuntimeError) as e:
+            return keep(f"不能降档重压（{e}）")
         ok = False
         try:
             code, err = self._run_ffmpeg(cmd, expect, idx)
@@ -1188,41 +1443,32 @@ class BatchRunner:
         except KeyboardInterrupt:
             self.cancel.cancel()
             err = ""
-        finally:
-            if not ok and tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
         if not ok:
-            why = "已停止" if self.cancel.cancelled else "失败：" + ((err or "").strip().splitlines()[-1:] or ["?"])[0]
-            msg = f"降档重压{why}，保留 {w} {q0} 的文件"
-            rep.warning(f"  {msg}")
-            res.notes.append(msg)
-            check["steps_applied"] = 0
-            return
-        meta_cfg = self.settings.get("metadata", {})
-        if self.et.available and meta_cfg.get("exiftool_copy", True):
-            e = metadata.copy_tags(self.et, it.src, tmp_path, comment, meta_cfg.get("map_to_xmp", True))
-            if e:
-                rep.warning(f"  ExifTool 补写元数据失败：{e}")
-                res.notes.append(f"ExifTool 失败：{e}")
+            return keep("降档重压" + ("已停止" if self.cancel.cancelled else
+                                  "失败：" + ((err or "").strip().splitlines()[-1:] or ["?"])[0]))
+        self._copy_tags(it, tmp_path, comment, res)
+        problems = self._verify(it, tmp_path, expect, res, n_audio, n_subs)
+        if problems:
+            self._keep_failed(it, tmp_path)
+            return keep(f"降档重压的成品没通过检查（{'；'.join(problems)}）")
         try:
-            os.replace(tmp_path, out_path)
-        except OSError as e:                    # the first output is open in a player ...
-            self._drop_partial(it)
-            msg = f"降档重压后无法替换文件，保留 {w} {q0} 的文件：{e}"
-            rep.warning(f"  {msg}")
-            res.notes.append(msg)
-            check["steps_applied"] = 0
-            return
-        self._set_times(it, out_path)
-        self._verify(it, out_path, expect, res)
+            self._source_unchanged(it)
+            if self._is_own(out_path):              # the only file ever replaced: the first output of this run
+                os.replace(tmp_path, out_path)
+                self._partial = None
+                self._set_times(it, out_path)
+                self._own[out_path] = _identity(out_path)
+            else:
+                out_path = self._publish(it, tmp_path, out_path)
+                res.output, res.out_name = out_path, out_path.name
+        except (OSError, RuntimeError) as e:        # the first output is open in a player ...
+            return keep(f"降档重压后无法替换文件（{e}）")
         res.seconds += monotonic() - t0
         res.quality, res.encoder = q, self._label(q)
         res.q_note += f"，整片校验降 {q0 - q} 档（{q0}→{q}）"
         check["steps_applied"] = q0 - q
         rep.info(f"  降档重压完成（{_fmt_time(monotonic() - t0)}）：{w} {q0} → {q}")
+        return out_path
 
     def _eye_shots(self, it: Item, out_path: Path, check: Dict[str, Any]):
         """Comparison screenshots of the spots that need a look, into logs/compare/<output name>/."""
@@ -1299,7 +1545,7 @@ class BatchRunner:
                   for t in (search.trials if search else []) + list(ck.get("down_trials") or [])]
         try:
             self.history.add(rec, trials)
-        except (OSError, Exception) as e:   # sqlite3.Error, a CSV opened in Excel (locked) ...
+        except Exception as e:              # sqlite3.Error, a CSV opened in Excel (locked) ...
             self.rep.warning(f"  记录写入 logs/ 失败（CSV 是否正在用 Excel 打开？）：{e}")
 
     def _ffmpeg_keys(self) -> bool:
@@ -1356,51 +1602,47 @@ class BatchRunner:
         return proc.returncode, "".join(err_lines)
 
     # ------------------------------------------------------------------ checks
-    def _verify(self, it: Item, out_path: Path, expect: float, res: FileResult):
+    def _verify(self, it: Item, out_path: Path, expect: float, res: FileResult, n_audio: int,
+                n_subs: int) -> List[str]:
+        """Compare a finished file with its original (see vidpack/verify.py). Returns what makes it unacceptable;
+        in a quick test, or with the check turned off, that is only a warning. Metadata is always only a warning."""
         rep, info = self.rep, it.info
-        try:
-            data = ffprobe_json(self.tools.ffprobe, out_path)
-        except (ProbeError, OSError, RuntimeError) as e:
-            rep.warning(f"  无法读取输出文件做检查：{e}")
-            res.notes.append("输出无法 ffprobe")
-            return
-        ov = first_video_stream(data.get("streams", [])) or {}
-        out_info = MediaInfo(out_path, 0, 0, 0, 0, to_float(data.get("format", {}).get("duration")),
-                             data.get("format", {}).get("tags", {}) or {}, ov, [])
 
         def warn(msg: str):
             rep.warning("  " + msg)
             res.notes.append(msg)
 
-        if expect > 0 and abs(out_info.duration - expect) > 1.5:
-            warn(f"时长 {out_info.duration:.1f}s，应为 {expect:.1f}s，请检查")
-
-        for key, label in (("color_primaries", "色域"), ("color_transfer", "传递函数"),
-                           ("color_space", "矩阵"), ("color_range", "范围")):
-            a, b = info.color(key), out_info.color(key)
-            if a and a != b:
-                warn(f"色彩标签不一致：{label} 源 {a} / 输出 {b or '无'}")
-
-        if abs(((info.rotation - out_info.rotation) + 180) % 360 - 180) > 0.5:
-            warn(f"旋转标记不一致：源 {info.rotation:g}° / 输出 {out_info.rotation:g}°")
+        strict = self.opt.verify and not self.opt.test_seconds
+        try:
+            out_info = probe_file(out_path, self.tools.ffprobe)
+        except (ProbeError, OSError, RuntimeError) as e:
+            if strict:
+                return [f"成品读不出来：{e}"]
+            warn(f"输出无法读取，没有检查：{e}")
+            return []
+        if verify.has_cover(info):
+            note = "封面图保留（ExifTool 当作标签复制）" if verify.has_cover(out_info) \
+                else f"按清单丢弃：{verify.COVER_LABEL}"
+            if note not in res.notes:               # a step-down checks a second time
+                rep.info(f"  {note}")
+                res.notes.append(note)
+        audio = [s for s, _, _, action in self._audio_plan(info) if action in ("copy", "encode")]
+        problems = verify.header_problems(info, out_info, audio, n_subs)
+        secs = 0.0
+        if strict:
+            secs, more = verify.check_output(self.tools.ffmpeg, info, it.decoded, out_info, self.cancel)
+            problems += more
+            if problems:
+                return problems
+            rep.info(f"  成品检查：通过（完整解码和对比 {secs:.1f} 秒）")
+        else:
+            if expect > 0 and abs(out_info.duration - expect) > 1.5:
+                problems.append(f"时长 {out_info.duration:.1f}s，应为 {expect:.1f}s，请检查")
+            for p in problems:
+                warn(p)
 
         if info.mastering or info.content_light:
-            # The output's HDR10 data may sit in the bitstream only -> read the first frame too.
-            try:
-                fr = ffprobe_json(self.tools.ffprobe, out_path,
-                                  ["-select_streams", "v:0", "-read_intervals", "%+#1", "-show_frames",
-                                   "-show_entries", "frame=side_data_list"])
-                frames = fr.get("frames", [])
-                out_info.frame_side_data = frames[0].get("side_data_list", []) if frames else []
-            except ProbeError:
-                pass
-            if info.mastering and not out_info.mastering:
-                warn("HDR10 母版显示元数据（mastering display）没有写进输出")
-            if info.content_light and not out_info.content_light:
-                warn("HDR10 MaxCLL/MaxFALL 没有写进输出")
-            if (info.mastering and out_info.mastering) or (info.content_light and out_info.content_light):
-                rep.info("  HDR10 元数据已保留")
-
+            rep.info("  HDR10 元数据已保留")
         if info.dovi:
             if out_info.dovi:
                 rep.info("  杜比视界配置已保留")
@@ -1413,6 +1655,7 @@ class BatchRunner:
                                     metadata.key_meta(out_tags, out_info.format_tags))
         for p in problems:
             warn(f"元数据：{p}")
+        return []
 
     # ------------------------------------------------------------------ summary
     def _log_summary(self, s: BatchSummary):
@@ -1422,7 +1665,7 @@ class BatchRunner:
         rep.info("")
         rep.info("=" * 46)
         rep.info(f"汇总：成功 {s.count(ST_OK)}，比原文件大 {s.count(ST_LARGER)}，跳过 {s.count(ST_SKIPPED)}，"
-                 f"失败 {s.count(ST_FAILED)}" + ("（已中途停止）" if s.cancelled else ""))
+                 f"失败 {s.count(ST_FAILED)}，{ST_CHECK} {s.count(ST_CHECK)}" + ("（已中途停止）" if s.cancelled else ""))
         if tin:
             est = "（测试模式，按同一片段估算）" if s.test_mode else ""
             rep.info(f"本次：{_fmt_gb(tin)} → {_fmt_gb(tout)}，节省 {_fmt_gb(tin - tout)}（{1 - tout / tin:.0%}）{est}")
@@ -1442,6 +1685,12 @@ class BatchRunner:
         failed = [r.rel_source for r in s.results if r.status == ST_FAILED]
         if failed:
             rep.error("失败：" + "，".join(failed))
+        for r in s.results:
+            if r.status == ST_CHECK:
+                rep.error(f"！！{r.rel_source}：" + "；".join(r.notes))
+        n, size = self._failed_space()
+        if n:
+            rep.info(f"没通过检查的成品：{logs_dir(self.settings) / FAILED_DIR} 里 {n} 个，占用 {_fmt_gb(size)}，不需要就可以删掉")
         rep.info(f"输出：{s.output_dir}")
         rep.info(f"记录：{s.history_csv}")
         rep.info("原文件没有被修改。删除任何东西之前请先检查结果。")

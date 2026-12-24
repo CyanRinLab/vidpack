@@ -134,4 +134,4 @@ def main(argv=None) -> int:
         return 2
     if summary.cancelled:
         return 130
-    return 1 if any(r.status == "失败" for r in summary.results) else 0
+    return 1 if any(r.status in ("失败", "成品检查失败") for r in summary.results) else 0

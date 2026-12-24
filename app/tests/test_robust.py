@@ -13,7 +13,7 @@ import test_predict
 from vidpack import app, cli, gui, menu, options
 from vidpack.core import metadata, pipeline, quality
 from vidpack.core.config import ConfigError, load_presets, load_settings
-from vidpack.core.events import CancelToken, FileProgress, FileResult, LogEvent, Reporter
+from vidpack.core.events import CancelToken, FileProgress, LogEvent, Reporter
 from vidpack.core.history import ErrorLogSink
 from vidpack.core.manifest import DONE, FAILED, Manifest
 from vidpack.core.metadata import KeyMeta
@@ -75,14 +75,14 @@ class TestBatch(Batch):
 
     def test_one_locked_output_does_not_stop_the_batch(self):
         self.two()
-        real, hit = os.replace, []
+        real, hit = os.rename, []
 
-        def replace(a, b):
+        def rename(a, b):
             if ".partial" in str(a) and not hit:
                 hit.append(a)
                 raise PermissionError("in use")
             return real(a, b)
-        with mock.patch.object(pipeline.os, "replace", replace):
+        with mock.patch.object(pipeline.os, "rename", rename):
             s = self.compress(larger="keep")
         self.assertEqual(s.results[0].status, "失败")
         self.assertIn("in use", s.results[0].notes[0])
@@ -98,22 +98,26 @@ class TestBatch(Batch):
 
         def replace(a, b):
             if ".partial" in str(a):
-                n.append(a)
-                if len(n) == 2:                                  # the first output is open in a player
-                    raise PermissionError("in use")
+                n.append(a)                                      # the first output is open in a player
+                raise PermissionError("in use")
             return real(a, b)
         with mock.patch.object(pipeline.os, "replace", replace):
             r = self.compress(auto_cq=True).results[0]
-        self.assertEqual((len(n), r.quality, r.output.is_file()), (2, test_predict.BEST, True))
+        self.assertEqual((len(n), r.quality, r.output.is_file()), (1, test_predict.BEST, True))
         self.assertTrue(any("无法替换" in x for x in r.notes))
         self.assertEqual([p.name for p in self.out.iterdir() if "partial" in p.name], [])
 
-    def test_failed_check_or_file_time_keeps_the_file(self):
-        for target, name in ((pipeline.BatchRunner, "_verify"), (metadata, "set_file_times")):
-            with self.subTest(name), mock.patch.object(target, name, mock.Mock(side_effect=PermissionError("x"))):
-                self.add(name + ".mp4")
-                self.compress(larger="keep")
-                self.assertEqual(self.entries()[name + ".mp4"]["status"], DONE)
+    def test_file_time_that_cannot_be_set_keeps_the_file(self):
+        self.add("a.mp4")
+        with mock.patch.object(metadata, "set_file_times", mock.Mock(side_effect=PermissionError("x"))):
+            self.compress(larger="keep")
+        self.assertEqual(self.entries()["a.mp4"]["status"], DONE)
+
+    def test_check_that_cannot_run_rejects_the_file(self):
+        self.add("a.mp4")
+        with mock.patch.object(pipeline.BatchRunner, "_verify", mock.Mock(side_effect=PermissionError("x"))):
+            self.compress(larger="keep")
+        self.assertEqual((self.entries()["a.mp4"]["status"], self.mp4s()), (FAILED, []))
 
     def test_names_in_folders_with_capitals_do_not_collide(self):
         (self.src / "DCIM").mkdir()
@@ -312,39 +316,6 @@ class TestProcess(unittest.TestCase):
         self.assertIsNotNone(procs[0].poll())
         procs[0].stdout.close()
         procs[0].stderr.close()
-
-
-class TestVerify(unittest.TestCase):
-    """The check of a finished file: what it must complain about."""
-    COLOUR = {"color_primaries": "bt2020", "color_transfer": "smpte2084", "color_space": "bt2020nc", "color_range": "tv"}
-
-    def notes(self, out_video, duration=10.0, src_extra=None):
-        turned = {"side_data_type": "Display Matrix", "rotation": -90}
-        src = dict(self.COLOUR, side_data_list=[turned] + (src_extra or []))
-        info = MediaInfo(path=Path("a.mov"), size=1, mtime=0, mtime_ns=0, ctime=0, duration=10.0, format_tags={},
-                         video=src, audio=[])
-        out = dict({"codec_type": "video", "codec_name": "hevc", "avg_frame_rate": "30/1"}, **self.COLOUR,
-                   side_data_list=[turned])
-        out.update(out_video)
-        runner = SimpleNamespace(rep=Reporter(), tools=SimpleNamespace(ffprobe=""), et=SimpleNamespace(available=False))
-        res = FileResult(Path("a.mov"), "a.mov")
-        data = {"streams": [out], "format": {"duration": str(duration)}, "frames": []}
-        with mock.patch.object(pipeline, "ffprobe_json", return_value=data):
-            pipeline.BatchRunner._verify(runner, SimpleNamespace(info=info, cls=SimpleNamespace(base="HLG")),
-                                         Path("b.mp4"), 10.0, res)
-        return " ".join(res.notes)
-
-    def test_complaints(self):
-        hdr10 = [{"side_data_type": "Mastering display metadata"}, {"side_data_type": "Content light level metadata"}]
-        dovi = [{"side_data_type": "DOVI configuration record"}]
-        self.assertEqual(self.notes({}), "")
-        self.assertIn("时长", self.notes({}, duration=8.0))
-        self.assertIn("传递函数", self.notes({"color_transfer": "bt709"}))
-        self.assertIn("色域", self.notes({"color_primaries": "unknown"}))
-        self.assertIn("旋转", self.notes({"side_data_list": []}))
-        self.assertIn("母版", self.notes({}, src_extra=hdr10))
-        self.assertIn("MaxCLL", self.notes({}, src_extra=hdr10))
-        self.assertIn("杜比视界层已丢失", self.notes({}, src_extra=dovi))
 
 
 class ScriptedUi:

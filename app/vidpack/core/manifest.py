@@ -13,6 +13,7 @@ MANIFEST_NAME = "vidpack_manifest.json"
 DONE = "done"
 DISCARDED_LARGER = "discarded_larger"
 FAILED = "failed"
+CHECK_FAILED = "check_failed"         # the output failed its check, a copy of the original is there instead
 
 
 class Manifest:
@@ -59,7 +60,7 @@ class Manifest:
         e = self.get(rel_source)
         if not e or e.get("size") != size or e.get("mtime_ns") != mtime_ns:
             return None
-        if e.get("status") == DONE:
+        if e.get("status") in (DONE, CHECK_FAILED):
             if not (output_dir / e.get("output", "")).is_file():
                 return None          # output was deleted by the user -> encode again
         elif e.get("status") != DISCARDED_LARGER:
