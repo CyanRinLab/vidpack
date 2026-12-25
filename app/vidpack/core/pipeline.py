@@ -363,7 +363,7 @@ class BatchRunner:
             "eye_below": float(ac.get("eye_check_below", 85)),
             "full_check": bool(opt.full_check),
             "full_min": float(opt.full_check_min_seconds if opt.full_check_min_seconds is not None
-                              else ac.get("full_check_min_seconds", 60)),
+                              else ac.get("full_check_min_seconds", 0)),
             "low_vmaf": float(opt.low_frame_vmaf if opt.low_frame_vmaf is not None else ac.get("low_frame_vmaf", 87)),
             "low_share": float(opt.low_frame_share if opt.low_frame_share is not None
                                else ac.get("low_frame_share", 0.3)),
@@ -413,7 +413,7 @@ class BatchRunner:
             it.window = quality.history_window(qs, c["lo"], c["hi"])
             if it.window:
                 it.window_note = (f"同类 {len(qs)} 条记录 {self.q_word} {min(qs)}～{max(qs)}，"
-                                  f"先搜 {it.window[0]}～{it.window[1]}")
+                                  f"从 {sum(it.window) // 2} 开始")
             it.pred = self._find_prediction(it)
         it.encoder_label = {"auto": f"{self.enc_name} 自动", "copy": "直接复制"}.get(it.q_plan) \
             or self._label(it.quality)
@@ -477,8 +477,8 @@ class BatchRunner:
         if it.pred is not None:
             return f"{w} {it.pred.q}（使用预测结果，不再搜索）" + ("，整片校验" if c["full_check"] else "")
         if it.q_plan == "auto":
-            first = f"，先搜 {it.window[0]}～{it.window[1]}" if it.window else ""
-            return f"自动（{w} {c['lo']}～{c['hi']}，二分法{first}）" + ("，整片校验" if c["full_check"] else "")
+            first = f"，从 {sum(it.window) // 2} 开始" if it.window else ""
+            return f"自动（{w} {c['lo']}～{c['hi']}{first}）" + ("，整片校验" if c["full_check"] else "")
         extra = []
         if it.bonus:
             extra.append(f"{it.cls.chroma} {it.bonus:+d}")
@@ -794,6 +794,7 @@ class BatchRunner:
         out_path = self.out_dir / it.out_rel
         tmp_path = self._claim(it, out_path)       # refuse now, not after a long search ...
         self._drop_partial(it)                     # ... but leave nothing behind while searching
+        t_file = monotonic()
         res = FileResult(it.src, it.rel, output=out_path, out_name=out_path.name, device=cls.device_code,
                          hdr_type=cls.type, in_size=it.stat.st_size)
         res.notes += cls.notes
@@ -1025,7 +1026,10 @@ class BatchRunner:
             in_size = int(in_size * opt.test_seconds / info.duration)   # same segment, estimated
         res.in_size, res.out_size = in_size, out_size
         seg = "，同一片段估算" if opt.test_seconds else ""
-        rep.success(f"  完成，用时 {_fmt_time(res.seconds)}：{_fmt_mb(in_size)} → {_fmt_mb(out_size)}"
+        took = _fmt_time(monotonic() - t_file)
+        if check.get("search_seconds"):
+            took += f"（寻找 {_fmt_time(check['search_seconds'])}，压制 {_fmt_time(res.seconds)}）"
+        rep.success(f"  完成，用时 {took}：{_fmt_mb(in_size)} → {_fmt_mb(out_size)}"
                     f"（{out_size / in_size:.0%}{seg}）")
 
         status = DONE
@@ -1210,7 +1214,7 @@ class BatchRunner:
         return args
 
     def _search_q(self, it: Item, gop: int, color_args: List[str], keep_whole: bool = True):
-        """Encode the sample segments at trial quality values and measure each with VMAF (bisection,
+        """Encode the sample segments at trial quality values and measure each with VMAF (few trials,
         see quality.bisect_search). Returns (SearchResult, the segments, seconds it took, reuse):
         when the only segment is the whole video (and keep_whole), reuse is the chosen trial encode,
         which then becomes the output video as it is; the caller removes its folder."""
@@ -1228,7 +1232,7 @@ class BatchRunner:
         else:
             where = "5 段样片 " + "、".join(f"{g.kind} {_fmt_mmss(g.start)}" for g in segs) + f"，各 {win:g} 秒"
         first = f"（{it.window_note}）" if it.window else ""
-        rep.info(f"  自动寻找 {self.q_word}：{where}；范围 {c['lo']}～{c['hi']}，二分法{first}；"
+        rep.info(f"  自动寻找 {self.q_word}：{where}；范围 {c['lo']}～{c['hi']}{first}；"
                  f"每段都要 VMAF 平均 ≥ {c['target_mean']:g} 且第{c['pct']:g}百分位 ≥ {c['target_p5']:g}")
 
         whole = keep_whole and len(segs) == 1 and segs[0].kind == "整片"
@@ -1236,9 +1240,10 @@ class BatchRunner:
         with tempfile.TemporaryDirectory(prefix="vidpack_cq_") as work:
             def measure(q: int) -> quality.Trial:
                 t = self._trial(it, segs, q, gop, color_args, Path(work), keep_dir)
-                ok = t.margin(c["target_mean"], c["target_p5"]) >= 0
+                ok = t.passes(c["target_mean"], c["target_p5"])
                 rep.info(f"    试 {self.q_word} {q}：{'达标' if ok else '未达标'}（{t.seconds:.0f} 秒）  "
-                         + "  ".join(f"{x.kind} {x.mean:.2f}/{x.low:.2f}" for x in t.segments))
+                         + "  ".join(f"{x.kind} {x.mean:.2f}/{x.low:.2f}" for x in t.segments)
+                         + "".join(f"；{self._spot_text(x)}" for x in t.segments if x.spots))
                 return t
 
             try:
@@ -1263,7 +1268,8 @@ class BatchRunner:
                keep_dir: Optional[Path] = None, known: Optional[Dict[str, quality.SegResult]] = None) -> quality.Trial:
         """Encode each segment at q exactly like the real encode and measure it with VMAF.
         known: results already measured at this q (by kind), reused instead of encoding again.
-        A 校验点 segment also gets its low-frame spots (whole-file check rule)."""
+        A 校验点 segment, and a whole video used as the sample, also get their low-frame spots
+        (whole-file check rule)."""
         c, fps, vidx = self.auto_cfg, it.info.fps or 30.0, it.info.video["index"]
         t0, frames, size, results = monotonic(), [], 0, []
         v_args = [str(a).format(q=q, gop=gop) for a in self.v_template]
@@ -1293,7 +1299,7 @@ class BatchRunner:
                 raise RuntimeError(f"VMAF 没有算出任何帧（{g.kind}）")
             sr = quality.SegResult(g.kind, g.start, vm.mean, vm.low(c["pct"]),
                                    [(g.start + n / fps, v) for n, v in vm.worst(3)], size=seg_bytes)
-            if g.kind == "校验点":
+            if g.kind == "校验点" or (g.kind == "整片" and c["full_check"]):
                 sr.spots = quality.low_frame_spots(vm.frames, fps, c["low_vmaf"], c["low_share"], c["low_window"],
                                                    offset=g.start)
             results.append(sr)
@@ -1306,6 +1312,11 @@ class BatchRunner:
             vr_mean, vr_low = vr.mean, vr.low(c["pct"])
         return quality.Trial(q, vr_mean, vr_low, size, monotonic() - t0, results)
 
+    def _spot_text(self, g: quality.SegResult) -> str:
+        """The worst second of a segment, e.g. "0:03.2 起 1 秒内低于 87 的帧占 40%"."""
+        s = max(g.spots, key=lambda x: x.share)
+        return f"{_fmt_mmss_ms(s.peak)} 起 {self.auto_cfg['low_window']:g} 秒内低于 {self.auto_cfg['low_vmaf']:g} 的帧占 {s.share:.0%}"
+
     def _limit_text(self, search) -> str:
         """Which segment kept the CQ from going higher, e.g. "卡住的：CQ 31 最暗 第5百分位 89.20"."""
         c, w = self.auto_cfg, self.q_word
@@ -1313,7 +1324,10 @@ class BatchRunner:
         if g is None:
             return f"已到范围上限 {w} {c['hi']}"
         lack_mean, lack_low = g.mean - c["target_mean"], g.low - c["target_p5"]
-        what = (f"第{c['pct']:g}百分位 {g.low:.2f}" if lack_low <= lack_mean else f"平均 {g.mean:.2f}")
+        if g.spots and min(lack_mean, lack_low) >= 0:
+            what = self._spot_text(g)
+        else:
+            what = f"第{c['pct']:g}百分位 {g.low:.2f}" if lack_low <= lack_mean else f"平均 {g.mean:.2f}"
         return f"卡住的：{w} {search.limit_q} {g.kind} {what}"
 
     def full_check_applies(self, it: Item, check: Dict[str, Any]) -> bool:
@@ -1330,7 +1344,7 @@ class BatchRunner:
         c, rep, w = self.auto_cfg, self.rep, self.q_word
         if not self.full_check_applies(it, check):
             if c["full_check"]:
-                why = "用整片当样片，已经整片测过" if len(check.get("segments") or []) == 1 \
+                why = "用整片当样片，寻找时已经按同样的规则逐帧检查过" if len(check.get("segments") or []) == 1 \
                     else f"短于 {c['full_min']:g} 秒"
                 rep.info(f"  整片校验：跳过（{why}）")
             return None

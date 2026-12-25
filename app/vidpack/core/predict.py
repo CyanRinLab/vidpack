@@ -24,7 +24,7 @@ from .history import MODE_DEFAULT, MODE_EXACT, REC_PREDICT, ErrorLogSink
 from .pipeline import BatchRunner, Item, JobOptions, Plan, _fmt_mb, _fmt_time
 from .probe import MediaInfo, to_float
 
-LONG_NOTE = "长视频实际压缩时，整片校验可能再降 1～2 档"
+LONG_NOTE = "实际压缩时，整片校验可能再降 1～2 档"
 REUSED = "沿用上次预测"
 HEADS = ["文件", "相机", "分辨率", "时长", "预测 CQ", "卡住的段", "估算大小", "节省", "耗时", "说明"]
 
@@ -124,7 +124,8 @@ class PredictRunner(BatchRunner):
             return f"沿用上次搜到的 {w} {it.pred.q}，只补整片校验"
         c = self.auto_cfg
         return f"搜索 {w} {c['lo']}～{c['hi']}" + ("，再完整编码做整片校验" if self.opt.exact_predict
-                                                 and c["full_min"] <= it.info.duration else "")
+                                                 and c["full_check"] and c["full_min"] <= it.info.duration
+                                                 and not quality.whole_only(it.info.duration, c["seg"]) else "")
 
     # ---- run
     def run(self, plan: Optional[Plan] = None) -> BatchSummary:

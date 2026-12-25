@@ -171,7 +171,7 @@ class SegResult:
     mean: float
     low: float                 # the chosen percentile (5th) of this segment's frames
     worst: List[Tuple[float, float]] = field(default_factory=list)   # (source second, score), lowest first
-    spots: List["LowSpot"] = field(default_factory=list)   # 1 s windows with too many low frames (校验点 only)
+    spots: List["LowSpot"] = field(default_factory=list)   # 1 s windows with too many low frames (校验点 and 整片 only)
     size: int = 0              # bytes of this encoded sample
 
     def margin(self, target_mean: float, target_low: float) -> float:
@@ -204,7 +204,7 @@ class Trial:
         return min(self.mean - target_mean, self.low - target_low)
 
     def passes(self, target_mean: float, target_low: float) -> bool:
-        """Every segment meets its standard (a 校验点 also has no 1 s window with too many low frames)."""
+        """Every segment meets its standard (校验点 and 整片 also have no 1 s window with too many low frames)."""
         if self.segments:
             return all(s.passes(target_mean, target_low) for s in self.segments)
         return self.margin(target_mean, target_low) >= 0
@@ -238,44 +238,59 @@ class SearchResult:
         return max(self.trials, key=lambda t: t.margin(self.target_mean, self.target_low))
 
 
+SLOPE = 0.4              # typical loss of margin (VMAF points) per q step; only used to guess where to try next
+GUESSES = 2              # after this many guesses the rest is plain halving
+
+
+def _next_q(trials: Dict[int, Trial], good: int, bad: int, target_mean: float, target_low: float) -> int:
+    """The q to try next, strictly between good (passes) and bad (fails): the highest one expected to
+    pass, from how far the measured neighbours are from the target. Halving when that says nothing."""
+    middle = (good + bad) // 2
+    if len(trials) > GUESSES:
+        return middle
+    above = trials[good].margin(target_mean, target_low) if good in trials else None
+    below = trials[bad].margin(target_mean, target_low) if bad in trials else None
+    if below is not None and below >= 0:       # failed for its low-frame spots: the margin says nothing
+        return middle
+    if above is not None and below is not None:
+        guess = good + (bad - good) * above / (above - below)
+    elif above is not None:
+        guess = good + above / SLOPE
+    else:
+        guess = bad + below / SLOPE
+    return max(good + 1, min(bad - 1, math.floor(guess + 1e-9)))
+
+
 def bisect_search(measure: Callable[[int], Trial], lo: int, hi: int,
                   target_mean: float, target_low: float, window: Optional[Tuple[int, int]] = None) -> SearchResult:
     """Largest q in [lo, hi] whose trial meets the target in every segment.
 
-    Bisection between the highest q known to pass and the lowest q known to fail, until both
+    Narrows down between the highest q known to pass and the lowest q known to fail, until both
     neighbours are measured: q passed and q+1 failed (or q is the top of the range, or the bottom of
-    the range failed). Every step is a real encode + VMAF; nothing is interpolated. Assumes quality
-    falls as q rises. 24-36 takes at most 4 trials.
+    the range failed). The first q is the middle of the range; the next ones are picked from how far
+    the last results are from the target (_next_q). A guess only decides what is tried next: the
+    answer always rests on real encodes + VMAF. Assumes quality falls as q rises. 24-36 usually takes
+    2-3 trials, never more than 6.
 
-    window: search this narrower span first (e.g. the history median +-2). When the answer lands on
-    its edge (its top passes, or its bottom fails), the search carries on over the rest of the range,
-    keeping what it already measured.
+    window: start in the middle of this span instead (the history median +-2).
     """
     lo, hi = min(lo, hi), max(lo, hi)
     trials: Dict[int, Trial] = {}
     order: List[Trial] = []
-    if window:
-        wa, wb = max(lo, min(window)), min(hi, max(window))
-        good, bad = wa - 1, wb + 1             # window bounds, not measured
-    else:
-        good, bad = lo - 1, hi + 1             # range bounds, never measured
-    while True:
-        while bad - good > 1:
-            q = (good + bad) // 2
-            t = measure(q)
-            t.q = q
-            trials[q] = t
-            order.append(t)
-            if t.margin(target_mean, target_low) >= 0:
-                good = q
-            else:
-                bad = q
-        if good >= lo and good not in trials:  # everything in the window failed: look below it
-            good = lo - 1
-        elif bad <= hi and bad not in trials:  # the top of the window passed: look above it
-            bad = hi + 1
+    good, bad = lo - 1, hi + 1                 # range bounds, never measured
+    while bad - good > 1:
+        if trials:
+            q = _next_q(trials, good, bad, target_mean, target_low)
         else:
-            break
+            q = max(lo, min(hi, sum(window) // 2)) if window else (good + bad) // 2
+        t = measure(q)
+        t.q = q
+        trials[q] = t
+        order.append(t)
+        if t.passes(target_mean, target_low):
+            good = q
+        else:
+            bad = q
     tt = dict(target_mean=target_mean, target_low=target_low)
     if good >= lo:
         if good < hi:
@@ -287,7 +302,7 @@ def bisect_search(measure: Callable[[int], Trial], lo: int, hi: int,
 def history_window(qs: Sequence[int], lo: int, hi: int, min_count: int = 5, max_spread: int = 4,
                    half: int = 2) -> Optional[Tuple[int, int]]:
     """Median +-half of earlier chosen q values for this kind of footage, when there are at least
-    min_count of them and they span at most max_spread steps; else None (search the whole range)."""
+    min_count of them and they span at most max_spread steps; else None. The search starts in its middle."""
     qs = sorted(int(q) for q in qs)
     if len(qs) < min_count or qs[-1] - qs[0] > max_spread:
         return None

@@ -107,7 +107,7 @@
   },
 
   "auto_cq": {
-    "_comment": "Automatic CQ search (off unless turned on in the menu or with --auto-cq). 5 sample segments (3 evenly spread, the busiest, the darkest and smoothest); a CQ passes only if EVERY segment has VMAF mean >= target_mean and low_percentile-th percentile frame >= target_p5. Bisection over the range, every step encoded and measured. Videos shorter than min_duration_seconds (0 = none), and HDR (HLG / PQ / Dolby Vision), use the preset CQ; videos too short for 5 separate segments use the whole video as one. Search range = preset quality - range_below ... + range_above (hevc-gpu: 24-36). Quality offset and the 4:2:2 bonus are not used when searching. Frames below eye_check_below are flagged for a look (only a note). Whole-file check (on by default, videos >= full_check_min_seconds that had 5 segments): every frame; when any 1-second window has a share of frames below low_frame_vmaf >= low_frame_share, that spot becomes a 6th segment and the CQ steps down (at most 2 steps) until all 6 pass and the 6th has no such window, then the video is encoded once more.",
+    "_comment": "Automatic CQ search (off unless turned on in the menu or with --auto-cq). 5 sample segments (3 evenly spread, the busiest, the darkest and smoothest); a CQ passes only if EVERY segment has VMAF mean >= target_mean and low_percentile-th percentile frame >= target_p5. The next CQ to try is picked from how far the last result is from the target; every one tried is encoded and measured, and the answer always has its next CQ measured as failing. Videos shorter than min_duration_seconds (0 = none), and HDR (HLG / PQ / Dolby Vision), use the preset CQ; videos too short for 5 separate segments use the whole video as one. Search range = preset quality - range_below ... + range_above (hevc-gpu: 24-36). Quality offset and the 4:2:2 bonus are not used when searching. Frames below eye_check_below are flagged for a look (only a note). Videos that are their own sample must also have no bad second (rule below) at the chosen CQ. Whole-file check (on by default, videos >= full_check_min_seconds (0 = all) that had 5 segments): every frame; when any 1-second window has a share of frames below low_frame_vmaf >= low_frame_share, that spot becomes a 6th segment and the CQ steps down (at most 2 steps) until all 6 pass and the 6th has no such window, then the video is encoded once more.",
     "target_mean": 93.0,
     "target_p5": 90.0,
     "low_percentile": 5,
@@ -118,7 +118,7 @@
     "vmaf_scale_height": 1080,
     "vmaf_model": "vmaf_v0.6.1",
     "eye_check_below": 85.0,
-    "full_check_min_seconds": 60,
+    "full_check_min_seconds": 0,
     "low_frame_vmaf": 87.0,
     "low_frame_share": 0.3,
     "low_frame_window_seconds": 1.0,

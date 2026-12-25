@@ -325,8 +325,7 @@ class TestAutoCQ(unittest.TestCase):
         measure, calls = self.fake(self.FIVE)   # 最复杂 decides: p5 95 - 0.8 * (q - 24) >= 90  <=>  q <= 30
         r = bisect_search(measure, 24, 36, 93, 90)
         self.assertEqual((r.q, r.reached), (30, True))
-        self.assertEqual(calls, [30, 33, 31])   # middle, then halves; 30 passed and 31 failed: both measured
-        self.assertLessEqual(len(calls), 4)
+        self.assertEqual(calls, [30, 31])       # 30 only just passes, so 31 is next; both are measured
         self.assertEqual((r.limit.kind, r.limit_q), ("最复杂", 31))
         self.assertEqual(r.best_trial.q, 30)
 
@@ -359,8 +358,7 @@ class TestAutoCQ(unittest.TestCase):
         measure, calls = self.fake({k: (100.0, 99.0, 0.1) for k in self.FIVE})
         r = bisect_search(measure, 24, 36, 93, 90)
         self.assertEqual((r.q, r.reached, r.limit), (36, True, None))
-        self.assertEqual(calls[-1], 36)
-        self.assertLessEqual(len(calls), 4)
+        self.assertEqual(calls, [30, 36])                       # far above the target: straight to the top
 
     def test_short_video_uses_the_whole_file_as_one_segment(self):
         from vidpack.core.quality import bisect_search, plan_segments
@@ -410,7 +408,7 @@ class TestAutoCQ(unittest.TestCase):
         measure, calls = self.fake({k: (99.0, 96.0, 0.6) for k in self.FIVE})  # answer 34: top of the window passes
         r = bisect_search(measure, 24, 36, 93, 90, window=(28, 32))
         self.assertEqual(r.q, 34)
-        self.assertEqual(calls, [30, 31, 32, 34, 35])                          # window, then above it; 34 and 35 measured
+        self.assertEqual(calls, [30, 36, 34, 35])                              # not held back by it; 34 and 35 measured
         measure, calls = self.fake(dict(self.FIVE, 最复杂=(95.0, 92.0, 0.8)))  # answer 26: the whole window fails
         r = bisect_search(measure, 24, 36, 93, 90, window=(29, 33))
         self.assertEqual((r.q, r.reached, r.limit_q), (26, True, 27))
@@ -611,7 +609,7 @@ class TestAutoCQ(unittest.TestCase):
         self.assertEqual((default["target_mean"], default["target_p5"], default["auto_min_seconds"],
                           default["full_check"]), (93.0, 90.0, 0.0, True))
         self.assertEqual((default["full_check_min_seconds"], default["low_frame_vmaf"], default["low_frame_share"]),
-                         (60.0, 87.0, 0.3))
+                         (0.0, 87.0, 0.3))
         off = cli.options_from_args(cli.build_parser().parse_args(["--no-full-check"]))
         self.assertFalse(off.full_check)
         self.assertTrue(cli.options_from_args(cli.build_parser().parse_args([])).full_check)
