@@ -40,6 +40,7 @@ class TestPredict(unittest.TestCase):
         self.full_encodes = 0
         self.ffmpeg_version = "9.1"
         self.on_encode = None
+        self.burst = 0
         self.log = []
         for target, name, new in [
                 (tempfile, "tempdir", str(self.tmp)),
@@ -88,6 +89,9 @@ class TestPredict(unittest.TestCase):
         return 0, ""
 
     def fake_vmaf(self, ffmpeg, dist, ref, work, tag="", **kw):
+        if self.burst and tag != "full":      # one bad second at 5 s of a short video, above CQ `burst`
+            q = int(tag.split("_")[0][1:])
+            return quality.VmafResult([95.0] * 150 + [80.0 if q > self.burst else 95.0] * 10 + [95.0] * 140)
         if tag == "full":             # too many low frames at 2:00
             frames = [95.0] * 3600 + [80.0] * 20 + [95.0] * 5380
         else:
@@ -281,6 +285,34 @@ class TestPredict(unittest.TestCase):
         r = self.run_it(exact_predict=True).results[0]
         self.assertEqual((r.quality, r.out_size, self.full_encodes), (34, seg_bytes(34), 0))   # whole file = real size
         self.assertNotIn(predict.LONG_NOTE, r.notes)
+
+    def test_bad_second_in_a_short_video_lowers_the_cq(self):
+        self.duration, self.burst = 10.0, 30          # 10 of 300 frames: the 5th percentile does not see them
+        self.add("a.mp4")
+        r = self.run_it().results[0]
+        self.assertEqual((r.quality, r.status), (30, "成功"))
+        self.assertIn("1 秒内", r.limit)              # the reason is named
+        r = self.run_it(full_check=False, force_predict=True).results[0]
+        self.assertEqual(r.quality, 36)               # rule turned off
+
+    def test_videos_under_a_minute_get_the_whole_file_check(self):
+        self.duration = 40.0
+        self.add("a.mp4")
+        r = self.run_it(predict_only=False).results[0]
+        self.assertEqual((r.quality, self.full_encodes), (33, 2))      # stepped down once, encoded again
+
+    def test_time_shown_includes_the_search(self):
+        self.duration = 10.0
+        self.add("a.mp4")
+        real = pipeline.BatchRunner._search_q
+        slow = lambda *a, **k: (lambda r: (r[0], r[1], 90.0, r[3]))(real(*a, **k))
+        with mock.patch.object(pipeline.BatchRunner, "_search_q", slow):
+            self.run_it(predict_only=False)
+        self.assertTrue(any("完成，用时" in m and "寻找 00:01:30" in m for m in self.log), self.log)
+        self.log.clear()
+        self.run_it(predict_only=False, auto_cq=False, output_dir=self.root / "out2")
+        self.assertTrue(any("完成，用时" in m for m in self.log))
+        self.assertFalse(any("寻找 " in m for m in self.log if "完成，用时" in m))
 
     def test_history_kinds_stay_apart_and_a_file_counts_once(self):
         self.add("a.mp4")

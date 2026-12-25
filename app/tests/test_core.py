@@ -360,6 +360,36 @@ class TestAutoCQ(unittest.TestCase):
         self.assertEqual((r.q, r.reached, r.limit), (36, True, None))
         self.assertEqual(calls, [30, 36])                       # far above the target: straight to the top
 
+    def test_jumps_give_the_same_answer_as_trying_every_step(self):
+        from vidpack.core.quality import bisect_search
+        most = 0
+        for best in range(23, 37):
+            for drop in (0.05, 0.2, 0.4, 0.8, 1.5, 3.0):
+                for bend in (0.0, 0.15):                        # bend: quality falls faster and faster
+                    f = lambda q: 90 + (best + 0.5 - q) * drop - bend * max(0, q - best - 0.5) ** 2
+                    measure, calls = self.fake({"整片": (99.0, 90.0, 0.0)})
+                    real = lambda q: (calls.append(q), self.trial(q, 99.0, f(q)))[1]
+                    r = bisect_search(real, 24, 36, 93, 90)
+                    self.assertEqual((r.q, r.reached), (max(best, 24), best >= 24), (best, drop, bend, calls))
+                    self.assertEqual(len(calls), len(set(calls)))
+                    if 24 <= best < 36:
+                        self.assertTrue({best, best + 1} <= set(calls))      # both neighbours really measured
+                    most = max(most, len(calls))
+        self.assertLessEqual(most, 6)
+
+    @staticmethod
+    def trial(q, mean, low, spots=()):
+        from vidpack.core.quality import SegResult, Trial
+        return Trial(q, mean, low, segments=[SegResult("整片", 0.0, mean, low, spots=list(spots))])
+
+    def test_whole_video_with_a_bad_second_does_not_pass(self):
+        from vidpack.core.quality import LowSpot, bisect_search
+        # mean and percentile are fine up to 36, but above 27 one second is full of low frames
+        measure = lambda q: self.trial(q, 97.0, 94.0, [LowSpot(3, 4, 0.4, 3, 24, 60)] if q > 27 else [])
+        r = bisect_search(measure, 24, 36, 93, 90)
+        self.assertEqual((r.q, r.reached, r.limit_q), (27, True, 28))
+        self.assertTrue(r.limit.spots)
+
     def test_short_video_uses_the_whole_file_as_one_segment(self):
         from vidpack.core.quality import bisect_search, plan_segments
         windows = [(float(s), 100) for s in range(0, 7)]
