@@ -9,6 +9,8 @@ vidpack/
 ├─ input/            把要压缩的视频放这里（可以有子文件夹）
 ├─ output/           压缩结果和续跑清单
 ├─ logs/             所有处理记录（运行后自动建立，不进 git）
+├─ docs/             设计决定和项目经过
+├─ AGENTS.md         给 AI agent 的项目说明
 ├─ vidpack-gui.cmd   双击打开窗口（图形界面）
 ├─ vidpack.cmd       双击打开终端菜单（命令行界面）
 └─ app/              程序、配置和工具
@@ -195,7 +197,7 @@ py -3 -m vidpack.menu                                   # 终端菜单（和双�
 | `--exact-predict` | 精确预测：24 秒以上的视频在临时文件夹完整编码一次，走整片校验和降档（默认关） |
 | `--force-predict` | 重新预测，不沿用上次的结果 |
 | `--no-full-check` | 关掉整片校验（默认开：24 秒以上的视频逐帧校验，必要时降档重压一次） |
-| `--full-check-min-seconds S` / `--low-frame-vmaf N` / `--low-frame-share R` | 整片校验的长度门槛（默认 60）、低分帧分数（默认 87）、1 秒内低分帧占比（默认 0.3） |
+| `--full-check-min-seconds S` / `--low-frame-vmaf N` / `--low-frame-share R` | 整片校验的长度门槛（默认 0 = 都校验）、低分帧分数（默认 87）、1 秒内低分帧占比（默认 0.3） |
 
 不带任何参数运行，和菜单的“快速开始”一样：预设 CQ，不开 AQ，不自动寻找。
 
