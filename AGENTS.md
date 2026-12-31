@@ -138,7 +138,7 @@ py -3 -m unittest discover tests
 
 Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PYTHONUTF8=1`。
 
-共 231 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
+共 232 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
 
 | 测试文件 | 覆盖什么 |
 |---|---|

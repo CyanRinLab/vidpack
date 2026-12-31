@@ -58,7 +58,7 @@ GROUPS: List[Dict[str, Any]] = [
     # own_page: not part of 定制; the menu and the GUI show it on the prediction page
     {"key": "predict", "label": "预测 CQ（不压缩）", "own_page": True,
      "help": "只找出每个视频该用的 {q_word}，估算压完多大，不生成压缩文件。画质目标沿用“定制 → CQ 模式”"
-             "里的设置。之后压缩同一个文件时，文件、设置、FFmpeg 都没变就直接用预测结果，不再搜索。"},
+             "里的设置。之后用“自动找 {q_word}”压缩同一个文件时，文件、设置、FFmpeg 都没变就直接用预测结果，不再搜索。"},
 ]
 
 # One-line description of the current settings (top of the custom menu, GUI header).

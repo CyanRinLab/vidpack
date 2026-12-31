@@ -2,7 +2,9 @@
 /* vidpack GUI page. All settings, labels and conditions come from Python (app.Session.schema,
    built from vidpack/options.py): this file only draws them and sends choices back. */
 
-const vp = { data: null, page: "home", dropTarget: null, run: null, notices: [], customOpen: {} };
+const vp = { data: null, page: "home", dropTarget: null, run: null, notices: [], customOpen: {},
+             pending: null,      // a number typed but not confirmed yet: async () => true when it was taken over
+             visit: 0 };         // counts page changes, so that a slow answer does not pull the user back
 window.vp = vp;
 
 // ------------------------------------------------------------------ small DOM helpers
@@ -79,7 +81,7 @@ function renderNav() {
   const running = vp.run && !vp.run.done;
   const items = NAV.map(n => n.sep ? h("div", { class: "nav-sep" }) :
     h("button", { class: "nav-item" + (vp.page === n.key ? " active" : ""), disabled: running,
-                  onclick: () => show(n.key) }, n.label));
+                  onclick: () => go(n.key) }, n.label));
   if (vp.run) items.unshift(h("button", { class: "nav-item" + (vp.page === "run" ? " active" : ""),
                                           onclick: () => show("run") }, running ? `● 正在${vp.run.pv.predict ? "预测" : "压缩"}` : "上次运行结果"));
   document.getElementById("nav-items").replaceChildren(...items);
@@ -90,6 +92,8 @@ function renderNav() {
 
 function show(page, arg) {
   vp.page = page;
+  vp.pending = null;
+  vp.visit++;
   renderNav();
   ({ home: renderHome, custom: renderCustom, stats: renderStats, history: renderHistory,
      predict: renderPredict, run: renderRun, preview: () => renderPreview(arg) })[page]();
@@ -100,7 +104,18 @@ function option(key) {
   for (const g of vp.data.schema.groups) for (const o of g.options) if (o.key === key) return o;
   return null;
 }
+/* Before anything else happens on the page: take over a number that was typed without pressing 确定.
+   False when it is not acceptable (the reason is on screen and the page stays). */
+async function takePending() {
+  const p = vp.pending;
+  return p ? await p() : true;
+}
+async function go(page) {
+  if (await takePending()) show(page);
+}
+
 async function setOption(key, value) {
+  if (!await takePending()) return;
   const r = await call("set_option", key, value);
   if (r) { vp.data = r; show(vp.page); }
 }
@@ -111,7 +126,7 @@ function folderRow(key, withLabel = true) {
   const zone = h("div", { class: "folder", "data-drop": key },
     withLabel ? h("span", { class: "label", text: o.label }) : null,
     h("span", { class: "path", title: o.value || o.empty_label, text: o.value || o.empty_label }),
-    h("button", { class: "btn", onclick: async () => { const r = await call("pick_folder", key); if (r) { vp.data = r; show(vp.page); } } }, "选择…"),
+    h("button", { class: "btn", onclick: async () => { if (!await takePending()) return; const r = await call("pick_folder", key); if (r) { vp.data = r; show(vp.page); } } }, "选择…"),
     o.value ? h("button", { class: "btn", onclick: () => setOption(key, "") }, "默认") : null);
   return zone;
 }
@@ -158,11 +173,21 @@ function customInputs(o) {
   const scale = c.scale || 1;
   const cur = [o.value === null ? "" : (c.base || 0) + o.value / scale];
   const inputs = cur.map(v => h("input", { type: "number", min: c.min, max: c.max, step: "any", value: v }));
-  const apply = async () => {
+  const take = async () => {
     const r = await call("set_custom", o.key, inputs.map(i => i.value));
-    if (r) { vp.data = r; show(vp.page); }
+    if (r) { vp.data = r; vp.pending = null; }
+    return !!r;
   };
-  inputs.forEach(i => i.addEventListener("keydown", e => { if (e.key === "Enter") apply(); }));
+  const apply = async () => { if (await take()) show(vp.page); };
+  inputs.forEach(i => {
+    i.addEventListener("keydown", e => { if (e.key === "Enter") apply(); });
+    i.addEventListener("input", async () => {
+      const other = vp.pending;            // typed into another field before: take that one over first
+      const empty = o.value === null && inputs.every(x => x.value === "");      // nothing there before or now
+      vp.pending = empty ? null : take;
+      if (other && other !== take && await other()) vp.pending = take;
+    });
+  });
   return h("span", { class: "custom" },
     inputs[0], c.unit ? h("span", { text: c.unit }) : null,
     h("button", { class: "btn", onclick: apply }, "确定"));
@@ -179,7 +204,8 @@ function control(o) {
   if (o.custom) {
     const open = vp.customOpen[o.key] || !known;
     parts.push(open ? customInputs(o)
-                    : h("button", { class: "btn", style: "margin-left:8px", onclick: () => { vp.customOpen[o.key] = true; show(vp.page); } }, "自定义…"));
+                    : h("button", { class: "btn", style: "margin-left:8px", onclick: async () => {
+                        if (await takePending()) { vp.customOpen[o.key] = true; show(vp.page); } } }, "自定义…"));
   }
   return h("div", { class: "row" }, parts);
 }
@@ -207,7 +233,7 @@ function renderCustom() {
     h("div", { class: "row" },
       h("div", {}, h("h1", { text: "定制" }), h("p", { class: "sub", text: "改动会自动保存，下次“按上次设置开始”就用这些设置。" })),
       h("div", { class: "spacer" }),
-      h("button", { class: "btn big", onclick: () => show("predict") }, "预测 CQ"),
+      h("button", { class: "btn big", onclick: () => go("predict") }, "预测 CQ"),
       h("button", { class: "btn primary big", onclick: () => prepare("custom") }, "▶ 开始压缩")),
     h("div", { class: "card" }, h("div", { class: "row" }, h("span", { class: "muted", text: "当前" }),
       h("span", { class: "summary", text: s.summary }))),
@@ -232,9 +258,12 @@ function renderPredict() {
 
 // ------------------------------------------------------------------ preview
 async function prepare(kind) {
+  if (!await takePending()) return;
+  const visit = ++vp.visit;
   setMain(h("div", { class: "loading" }, h("div", { class: "spinner" }), h("div", { text: "正在读取视频信息……" })));
   const pv = await call("prepare", kind);
   vp.backTo = ["custom", "predict"].includes(kind) ? kind : "home";
+  if (visit !== vp.visit) return;          // the user went to another page meanwhile
   if (!pv) { show(vp.backTo); return; }
   show("preview", pv);
 }
@@ -270,6 +299,7 @@ function renderPreview(pv) {
 
 // ------------------------------------------------------------------ run
 async function startRun(pv) {
+  if (vp.run && !vp.run.done) return;      // a double click
   vp.run = { pv, total: pv.to_encode, index: 0, fraction: 0, results: [], log: [], done: null, stopping: false };
   const r = await call("start");
   if (!r) { vp.run = null; return; }
@@ -410,8 +440,8 @@ function doneCard(d) {
     c.check ? h("div", { class: "notice error", text: `有 ${c.check} 个文件没通过成品检查，没有用压缩版。原因见下面的日志。` }) : null,
     h("div", { class: "stats-grid", style: "margin-bottom:16px" },
       box("文件", `${c.ok} 成功`, `比原文件大 ${c.larger}，跳过 ${c.skipped}，失败 ${c.failed}` + (c.check ? `，成品检查失败 ${c.check}` : "")),
-      box("本次节省", d.this_run.saved, `${d.this_run.in} → ${d.this_run.out}（${d.this_run.pct}）`),
-      box("输出文件夹累计", `${d.all.files} 个`, `${d.all.in} → ${d.all.out}（节省 ${d.all.pct}）`)),
+      box("本次节省", d.this_run.saved, `${d.this_run.in} → ${d.this_run.out}` + (d.this_run.pct ? `（${d.this_run.pct}）` : "")),
+      box("输出文件夹累计", `${d.all.files} 个`, `${d.all.in} → ${d.all.out}` + (d.all.pct ? `（节省 ${d.all.pct}）` : ""))),
     h("div", { class: "row", style: "margin-bottom:16px" },
       h("button", { class: "btn primary", onclick: () => call("open_folder", d.output_dir) }, "打开输出文件夹"),
       h("button", { class: "btn", onclick: () => show("home") }, "回到开始"),

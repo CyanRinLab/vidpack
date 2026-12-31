@@ -310,6 +310,32 @@ class TestMenuFlow(test_robust.TestMenu):
         self.assertEqual((m.state["cq_mode"], m.state["manual_cq"]), ("manual", 38))
 
 
+    def test_every_choice_and_every_number_can_be_set(self):
+        """All rows of the menu, one after another: each offered value ends up in the settings."""
+        with mock.patch.object(test_robust.ScriptedUi, "numbers", lambda ui, *a: ui.answers.pop(0), create=True), \
+                mock.patch("builtins.print"):
+            for mode in ("preset", "auto", "manual"):
+                m = self.drive(menu.BACK)
+                m.state.update(cq_mode=mode, manual_cq=30)
+                for o in options.OPTIONS:
+                    if o["type"] == "dir" or not o.get("menu", True) or not options.applies(o, m.state):
+                        continue
+                    before = dict(m.state)
+                    answers = [([c["value"]], c["value"]) for c in options.choices_for(o, m.state, m.ctx())]
+                    if o.get("custom"):
+                        c, scale = o["custom"], o["custom"].get("scale", 1)
+                        n = min(c["max"], c["min"] + 1)
+                        want = n - m.ctx()["base"] if o["type"] == "qrel" else n * scale
+                        answers.append((([menu.CUSTOM] if answers else []) + [[float(n)]], want))
+                    for typed, want in answers:
+                        with self.subTest(f"{mode} {o['key']} {typed}"):
+                            m.state.update(before)
+                            m.ui.answers = typed + ([[31.0]] if typed == ["manual"] else [])
+                            m.edit(o)
+                            self.assertEqual((m.state[o["key"]], m.ui.answers), (want, []))
+                    m.state.update(before)
+
+
 for _n in [n for n in dir(test_robust.TestMenu) if n.startswith("test_")]:
     setattr(TestMenuFlow, _n, None)
 
