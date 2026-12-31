@@ -90,7 +90,7 @@ OPTIONS: List[Dict[str, Any]] = [
                  {"value": "SDR", "label": "SDR", "help": "普通画面、调色后的成片"}],
      "help": "对这次的所有文件生效。只改文件名后缀、统计类别和记录，不改画面，也不改色彩信息。"
              "已完成的文件不会因为改了它而重压或改名。",
-     "cli": {"flag": "--type", "more_choices": ["HDR", "HLG", "DV"]},
+     "cli": {"flag": "--type", "more_choices": ["HDR", "HLG"]},
      "cli_help": "素材类型：auto = 自动识别（默认），LOG / SDR 等 = 手动指定所有文件（只改文件名、统计和记录）",
      "job": "force_type"},
 

@@ -8,12 +8,12 @@ from typing import Dict, List, Optional
 
 from .probe import MediaInfo
 
-TYPES = ("SDR", "HDR", "HLG", "DV", "LOG")
+TYPES = ("SDR", "HDR", "HLG", "LOG")
 
 
 @dataclass
 class Classification:
-    type: str                   # label used in the file name: SDR / HDR (PQ) / HLG / DV / LOG
+    type: str                   # label used in the file name: SDR / HDR (PQ) / HLG / LOG; Dolby Vision: its base layer
     base: str                   # what the encoder must preserve: SDR / HDR / HLG
     device_code: str
     device_name: str            # "make model" as found, for the CSV
@@ -23,6 +23,12 @@ class Classification:
     auto_type: str = ""         # what was detected (type_rules included); differs from type only when set by hand
     manual: bool = False        # type was chosen by hand: a label, it decides nothing about the encode
     manual_note: str = ""       # also in notes
+    dolby: bool = False         # Dolby Vision
+
+    @property
+    def hdr(self) -> bool:
+        """HDR of any kind, whatever the label chosen by hand says."""
+        return self.dolby or self.auto_type in ("HDR", "HLG") or self.base in ("HDR", "HLG")
 
 
 def device_string(info: MediaInfo) -> str:
@@ -106,11 +112,11 @@ def classify(info: MediaInfo, settings: Dict, rel_path: str = "", force_type: Op
         if base == "SDR":
             base = {"1": "HDR", "4": "HLG"}.get(compat, base)
         notes.append(f"杜比视界 Profile {dovi.get('dv_profile', '?')}.{compat or '?'}，基础层 {base}")
-        typ = "DV"
+        typ = "HDR" if base == "SDR" and compat != "2" else base     # profile 5 has no SDR or HDR10 base layer
     else:
         typ = base
 
-    if typ == "SDR":
+    if typ == "SDR" and not dovi:
         why = _is_log(info, settings)
         if why:
             typ = "LOG"
@@ -135,4 +141,4 @@ def classify(info: MediaInfo, settings: Dict, rel_path: str = "", force_type: Op
 
     code, name = device_code(info, settings)
     return Classification(typ, base, code, name, info.chroma, info.bit_depth, notes,
-                          auto_type, manual, manual_note)
+                          auto_type, manual, manual_note, bool(dovi))

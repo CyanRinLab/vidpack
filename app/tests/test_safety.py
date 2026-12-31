@@ -89,7 +89,7 @@ class TestNothingIsOverwritten(Originals, test_robust.Batch):
         self.assertEqual(first.read_bytes(), b"the only copy of the first video")
         self.assertNotEqual(first, second)
         self.assertFalse([m for m in self.log if "已经存在" in m])            # known before, shown in the preview
-        self.assertTrue(second.name.endswith("_2.mp4"), second.name)
+        self.assertIn("_N002_", second.name)
 
     def test_redo_and_quick_test_keep_the_earlier_file(self):
         """B3"""
@@ -132,7 +132,7 @@ class TestNothingIsOverwritten(Originals, test_robust.Batch):
                     r = self.compress(larger=larger).results[0]
                 self.assertEqual({p.read_bytes() for p in done}, {b"new arrival"})
                 self.assertNotIn(r.status, ("失败",), r.notes)
-                self.assertTrue(r.output.stem.endswith("_2"), r.output.name)
+                self.assertIn("_N002_", r.output.name)
                 self.assertEqual(self.entries()[src_name]["output"], r.output.name)
                 if src_name != "a.mp4":
                     self.assertEqual(sha(r.output), sha(src))
@@ -150,7 +150,7 @@ class TestNothingIsOverwritten(Originals, test_robust.Batch):
         with mock.patch.object(pipeline.BatchRunner, "_full_check", full_check):
             r = self.compress(auto_cq=True).results[0]
         self.assertEqual({p.read_bytes()[:15] for p in self.out.glob("*.mp4")}, {b"somebody else's", b"x" * 15})
-        self.assertTrue(r.output.name.endswith("_2.mp4"))
+        self.assertIn("_N002_", r.output.name)
 
     def test_original_that_changes_during_the_encode(self):
         """B6: for an encode and for a copy"""

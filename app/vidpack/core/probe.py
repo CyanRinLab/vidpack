@@ -140,6 +140,17 @@ class MediaInfo:
         return to_float(d.get("rotation")) if d else 0.0
 
     @property
+    def display_size(self) -> "tuple[int, int]":
+        """(width, height) as a player shows it: non-square pixels stretched, rotation applied."""
+        w, h = int(self.video.get("width") or 0), int(self.video.get("height") or 0)
+        try:
+            n, d = (int(x) for x in str(self.video.get("sample_aspect_ratio") or "1:1").split(":"))
+            w = round(w * n / d) if n > 0 and d > 0 else w
+        except ValueError:
+            pass
+        return (h, w) if round(self.rotation / 90) % 2 else (w, h)
+
+    @property
     def dovi(self) -> Optional[dict]:
         return _side_data(self.video.get("side_data_list"), "DOVI configuration")
 

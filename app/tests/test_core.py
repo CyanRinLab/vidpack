@@ -58,12 +58,12 @@ class TestNames(unittest.TestCase):
 
     def test_default_template(self):
         n = naming.render_name(self.N["template"], datetime(2026, 12, 17, 14, 30), "IPH", "HDR", self.N)
-        self.assertEqual(n, "261217_1430_IPH_HDR")
+        self.assertEqual(n, "261217_143000_IPH_HDR")
 
     def test_omit_sdr(self):
         cfg = dict(self.N, omit_sdr=True)
         self.assertEqual(naming.render_name(cfg["template"], datetime(2026, 11, 3, 9, 15), "XT5", "SDR", cfg),
-                         "261103_0915_XT5")
+                         "261103_091500_XT5")
 
     def test_dedupe(self):
         taken = {"261103_0915_xt5_log", "261103_0915_xt5_log_2"}
@@ -84,7 +84,7 @@ class TestClassify(unittest.TestCase):
         v = {"color_transfer": "arib-std-b67", "side_data_list": [
             {"side_data_type": "DOVI configuration record", "dv_profile": 8, "dv_bl_signal_compatibility_id": 4}]}
         c = classify.classify(make_info(video=v), SETTINGS)
-        self.assertEqual((c.type, c.base), ("DV", "HLG"))
+        self.assertEqual((c.type, c.base, c.hdr), ("HLG", "HLG", True))
 
     def test_fuji_flog(self):
         c = classify.classify(make_info(exif={"FujiFilm:VideoRecordingMode": "F-log2",
@@ -106,7 +106,7 @@ class TestClassify(unittest.TestCase):
         unknown = make_info({"make": "Acme", "model": "Cam 1"})
         self.assertEqual(classify.device_code(iph, SETTINGS)[0], "IPH")
         self.assertEqual(classify.device_code(dji, SETTINGS)[0], "OSN")
-        self.assertEqual(classify.device_code(unknown, SETTINGS)[0], "CAM")
+        self.assertEqual(classify.device_code(unknown, SETTINGS)[0], "UNK")
         self.assertEqual(classify.device_code(make_info(), SETTINGS)[0], "UNK")
         self.assertEqual(classify.device_code(make_info({"encoder": "Lavf63.16.100"}), SETTINGS)[0], "UNK")
 
@@ -553,7 +553,7 @@ class TestAutoCQ(unittest.TestCase):
     def test_hdr_skips_and_short_follows_the_option(self):
         from vidpack.core.pipeline import quality_plan
         self.assertEqual(quality_plan(False, True, "HLG", "HLG", 300, 0), "hdr")
-        self.assertEqual(quality_plan(False, True, "DV", "SDR", 300, 0), "hdr")
+        self.assertEqual(quality_plan(False, True, "HDR", "SDR", 300, 0), "hdr")
         self.assertEqual(quality_plan(False, True, "SDR", "SDR", 5, 0), "auto")      # default 0: every length
         self.assertEqual(quality_plan(False, True, "SDR", "SDR", 5, 30), "short")
         self.assertEqual(quality_plan(False, False, "SDR", "SDR", 300, 0), "preset")

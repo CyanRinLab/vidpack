@@ -22,7 +22,7 @@ from .core.pipeline import BatchRunner, Plan, default_output_dir, scan
 from .core.predict import make_runner
 from .core.tools import find_tools
 
-TYPE_LABEL = {"SDR": "SDR", "HDR": "HDR10", "HLG": "HLG", "DV": "杜比视界", "LOG": "LOG"}
+TYPE_LABEL = {"SDR": "SDR", "HDR": "HDR10", "HLG": "HLG", "LOG": "LOG"}
 
 # Where the settings of a run come from (first line of the preview).
 ORIGIN = {

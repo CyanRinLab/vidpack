@@ -192,7 +192,7 @@ class TestFaults(test_safety.Real):
         self.out.mkdir(exist_ok=True)
         (self.out / name).write_bytes(b"mine")
         r = self.go(larger="keep").results[0]
-        self.assertEqual((r.output.stem, (self.out / name).read_bytes()), (Path(name).stem + "_2", b"mine"))
+        self.assertEqual((r.output.stem, (self.out / name).read_bytes()), (Path(name).stem.replace("_N001_", "_N002_"), b"mine"))
 
 
 class TestStalePrediction(test_safety.Originals, test_robust.Batch):

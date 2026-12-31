@@ -21,13 +21,14 @@
   },
 
   "naming": {
-    "_comment": "Fields: {date} {time} {src} {type}. Duplicates get _2, _3 ... in capture-time order.",
-    "template": "{date}_{time}_{src}_{type}",
+    "_comment": "Fields: {date} {time} {src} {type} {ori} {size} {cmp}. ori: HOR / VRT, as shown on the screen; square = what a square picture gets (HOR or VRT; empty = such files are skipped and listed). size: UHD / QHD / FHD / LOW by the short side. cmp: CMP when FFmpeg encoded the file. Several files of one second get a letter after the time (b, c, ...); files without a capture time get N001, N002 ... instead of the time.",
+    "template": "{date}_{time}_{src}_{type}_{ori}_{size}_{cmp}",
     "date_format": "%y%m%d",
-    "time_format": "%H%M",
+    "time_format": "%H%M%S",
     "omit_sdr": false,
-    "unknown_camera": "CAM",
+    "unknown_camera": "UNK",
     "unknown_source": "UNK",
+    "square": "",
     "test_suffix": "_test{n}s"
   },
 
@@ -46,7 +47,13 @@
     {"match": "Osmo Nano", "code": "OSN"},
     {"match": "Osmo Pocket 3", "code": "OP3"},
     {"match": "OsmoPocket3", "code": "OP3"},
-    {"match": "Osmo Action", "code": "OSA"}
+    {"match": "Osmo Action", "code": "OSA"},
+    {"match": "Ace Pro 2", "code": "AP2"},
+    {"match": "ZV-E10", "code": "SNY"},
+    {"match": "ZV-E1", "code": "ZE1"},
+    {"match": "NIKON Z 7_2", "code": "Z72"},
+    {"match": "Z7 II", "code": "Z72"},
+    {"match": "Z7II", "code": "Z72"}
   ],
 
   "make_fallback": {

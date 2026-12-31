@@ -17,7 +17,7 @@ class TestLabel(test_robust.Batch):
         self.add("a.mp4")
         r = self.compress(force_type="LOG").results[0]
         note = "手动指定 LOG，自动识别为 SDR"
-        self.assertTrue(r.output.stem.endswith("_LOG"), r.output)
+        self.assertIn("_LOG_", r.output.stem)
         self.assertIn(note, r.notes)
         self.assertTrue(any(note in m for m in self.log))
         rec = self.rows()[-1]
@@ -31,7 +31,7 @@ class TestLabel(test_robust.Batch):
         for kw in ({}, {"force_type": "auto"}):
             self.out = self.root / f"out{len(kw)}"
             r = self.compress(**kw).results[0]
-            self.assertTrue(r.output.stem.endswith("_SDR"), r.output)
+            self.assertIn("_SDR_", r.output.stem)
             self.assertEqual(r.notes, [])
             rec = self.rows()[-1]
             self.assertEqual((rec["hdr_type"], rec["type_source"], rec["auto_type"]), ("SDR", "自动", "SDR"))
@@ -44,13 +44,13 @@ class TestLabel(test_robust.Batch):
     def test_copied_original_gets_the_label_too(self):
         self.add("eff.mp4")
         r = self.compress(force_type="LOG").results[0]
-        self.assertEqual((r.encoder, r.output.stem.endswith("_LOG")), ("直接复制", True))
+        self.assertEqual((r.encoder, "_LOG_" in r.output.stem), ("直接复制", True))
         self.assertIn("手动指定 LOG，自动识别为 SDR", r.notes)
 
     def test_hdr_is_never_searched_whatever_the_label(self):
         self.add("hlg.mp4")
         r = self.compress(auto_cq=True, force_type="SDR").results[0]
-        self.assertEqual((self.encodes, r.output.stem.endswith("_SDR")), ([], True))
+        self.assertEqual((self.encodes, "_SDR_" in r.output.stem), ([], True))
 
     def test_log_and_graded_versions_do_not_share_a_name(self):
         """The same shot twice in one output folder: the original (LOG) and the graded file (SDR)."""
@@ -62,8 +62,8 @@ class TestLabel(test_robust.Batch):
         os.utime(self.add("c.mp4", b"graded"), (1.6e9, 1.6e9))
         first = {n: (self.out / n).read_bytes() for n in self.mp4s()}
         self.compress()
-        names = [n[:-4].split("_UNK_")[1] for n in self.mp4s()]
-        self.assertEqual(names, ["LOG", "LOG_2", "SDR"])
+        names = [n[7:].split("_HOR_")[0] for n in self.mp4s()]
+        self.assertEqual(names, ["N001_UNK_LOG", "N002_UNK_LOG", "N003_UNK_SDR"])
         self.assertEqual({n: (self.out / n).read_bytes() for n in first}, first)
 
     def test_prediction_is_used_again_after_a_change_of_label(self):
@@ -79,7 +79,7 @@ class TestOption(unittest.TestCase):
 
     def test_command_line(self):
         self.assertEqual([self.parse(), self.parse("--type", "LOG"), self.parse("--type", "SDR")], ["auto", "LOG", "SDR"])
-        for old in ("HDR", "HLG", "DV"):                         # accepted before the option existed
+        for old in ("HDR", "HLG"):                               # accepted before the option existed
             self.assertEqual(self.parse("--type", old), old)
 
     def test_menu_and_window(self):

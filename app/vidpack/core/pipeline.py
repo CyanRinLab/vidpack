@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -26,7 +27,8 @@ from .filters import FilterChain
 from .history import BOTTOM, MODE_DEFAULT, MODE_EXACT, TOP, ErrorLogSink, History, class_key, gpu_info, iso_band, read_iso, res_class
 from .identity import SEARCH_VERSION, fingerprint, settings_hash
 from .manifest import CHECK_FAILED, DISCARDED_LARGER, DONE, FAILED, FOLDER as LISTS_DIR, Manifest
-from .naming import CaptureTime, capture_time, dedupe, render_name
+from .naming import (CMP, CaptureTime, capture_time, core, dedupe, made_by_ffmpeg, name_time, orientation,
+                     render_name, size_mark, without_cmp)
 from .probe import MediaInfo, ProbeError, probe_file, to_float
 from .tools import NO_WINDOW, Tools, find_tools, run as run_tool, Cancelled
 
@@ -253,7 +255,7 @@ def quality_plan(copy: bool, auto_on: bool, hdr_type: str, base: str, duration: 
         return "copy"
     if not auto_on:
         return "preset"
-    if hdr_type in ("HDR", "HLG", "DV") or base in ("HDR", "HLG"):
+    if hdr_type in ("HDR", "HLG") or base in ("HDR", "HLG"):
         return "hdr"
     if duration < min_seconds:
         return "short"
@@ -485,7 +487,7 @@ class BatchRunner:
         if w % 2 or h % 2:
             it.odd = f"宽高是奇数（{w}x{h}），压缩会改变画面尺寸"
         it.q_plan = quality_plan(bool(it.copy_reason and not self.opt.test_seconds), self.auto_on,
-                                 cls.auto_type, cls.base, info.duration, c["min_seconds"])
+                                 "HDR" if cls.hdr else cls.auto_type, cls.base, info.duration, c["min_seconds"])
         if it.q_plan == "preset" and self.manual_q is not None:
             it.q_plan = "manual"
         if it.q_plan == "auto":
@@ -628,13 +630,18 @@ class BatchRunner:
             try:
                 it.info = probe_file(it.src, self.tools.ffprobe, self.et)
                 it.cls = classify(it.info, self.settings, it.rel, opt.force_type)
-                it.when = capture_time(it.info, it.cls.device_code, self.settings)
+                it.when = name_time(it.info, capture_time(it.info, it.cls.device_code, self.settings),
+                                    [*reversed(Path(it.rel).parts[:-1]), in_dir.name])
                 it.out_chroma = backends.used_chroma(opt.chroma, it.cls.chroma)
                 it.quality, it.bonus = self._quality(it.cls, it.out_chroma)
                 self._plan_quality(it)
                 if it.odd and opt.test_seconds:
                     it.result = FileResult(it.src, it.rel, in_size=it.stat.st_size, status=ST_SKIPPED,
                                            notes=[f"{it.odd}，正式运行会直接复制原片"])
+                elif manifest is not None and not self._ori(it):
+                    why = "画面是正方形，不知道算横还是竖，先跳过"
+                    it.result = FileResult(it.src, it.rel, in_size=it.stat.st_size, status=ST_SKIPPED, notes=[why])
+                    rep.warning(f"{it.rel}：{why}（在 settings.local.json 的 naming.square 写 HOR 或 VRT 后再运行）")
             except Exception as e:              # ProbeError, OSError, odd data: only this file is left out
                 it.result = FileResult(it.src, it.rel, in_size=it.stat.st_size, status=ST_FAILED,
                                        notes=[f"无法读取：{e}"])
@@ -642,13 +649,28 @@ class BatchRunner:
         for c in sorted({it.out_chroma for it in todo if it.result is None and it.q_plan != "copy"}):
             self._need_chroma(c)
         if manifest is not None:
-            self._assign_names([it for it in todo if it.result is None], manifest, out_dir)
+            named = [it for it in todo if it.result is None]
+            self._assign_names(named, manifest, out_dir)
+            numbered = [it for it in named if it.when.numbered]
+            if numbered:
+                rep.warning(f"{len(numbered)} 个视频没有可用的拍摄时间，名字里用编号代替时间：" + "，".join(
+                    f"{it.rel}（{it.when.source}）" for it in numbered[:3]) + (" 等" if len(numbered) > 3 else ""))
         return Plan(in_dir, out_dir, backend.label, self.preset_key, len(files), items, manifest)
+
+    def _ori(self, it: Item) -> str:
+        """HOR / VRT for the name; "" when nobody has said what a square is."""
+        n = self.settings.get("naming", {})
+        ori = orientation(it.info) or (n.get("square") if n.get("square") in ("HOR", "VRT") else "")
+        return ori or ("" if "{ori}" in n.get("template", "") and it.info.display_size[0] else "HOR")
+
+    def _test_name(self) -> "re.Pattern[str]":
+        """Matches the names of quick tests."""
+        a, _, b = self.settings.get("naming", {}).get("test_suffix", "_test{n}s").partition("{n}")
+        return re.compile(rf"{re.escape(a)}\d+{re.escape(b)}(_\d+)?$", re.IGNORECASE)
 
     def _has_videos(self, out_dir: Path, in_dir: Path, files: List[Path]) -> bool:
         """Are there videos where the outputs of these files go? Those of quick tests do not count."""
-        a, _, b = self.settings.get("naming", {}).get("test_suffix", "_test{n}s").partition("{n}")
-        test = re.compile(rf"{re.escape(a)}\d+{re.escape(b)}(_\d+)?$", re.IGNORECASE)
+        test = self._test_name()
         for folder in {out_dir / f.parent.relative_to(in_dir) for f in files}:
             if folder.is_dir() and any(p.suffix.lower() in VIDEO_EXTS and ".partial." not in p.name.lower()
                                        and not test.search(p.stem) for p in folder.iterdir()):
@@ -684,7 +706,7 @@ class BatchRunner:
             rep.info(f"VMAF   : {quality.vmaf_mode(self.tools.ffmpeg)}")
         to_encode = plan.to_encode
         n_skip = len(plan.skipped)
-        rep.info(f"视频   : 共 {plan.total} 个，本次要压 {len(to_encode)} 个，已完成跳过 {n_skip} 个"
+        rep.info(f"视频   : 共 {plan.total} 个，本次要压 {len(to_encode)} 个，跳过 {n_skip} 个"
                  + (f"，无法读取 {len(plan.failed)} 个" if plan.failed else ""))
         rep.emit(BatchPlanned(plan.total, len(to_encode), n_skip))
 
@@ -934,24 +956,33 @@ class BatchRunner:
                 taken[d] = s
             return taken[d]
 
-        # capture-time order makes _2, _3 stable from run to run
-        for it in sorted(items, key=lambda i: (i.when.local, i.rel.lower())):
+        def order(it: Item):
+            """By capture time, then those without one by name (clip2 before clip10): the same in every run."""
+            by_name = [int(x) if x.isdecimal() else x for x in re.split(r"(\d+)", it.rel.lower())]
+            return it.when.numbered, datetime.min if it.when.numbered else it.when.local, by_name
+
+        test = self._test_name()
+        for it in sorted(items, key=order):
             d = Path(it.rel).parent.as_posix()
             d = "" if d == "." else d
+            cmp = CMP if it.q_plan != "copy" or made_by_ffmpeg(it.info) else ""
             base = render_name(naming.get("template", "{date}_{time}_{src}_{type}"), it.when.local,
-                               it.cls.device_code, it.cls.type, naming) + test_suffix
+                               it.cls.device_code, it.cls.type, naming, "N001" if it.when.numbered else it.when.text,
+                               self._ori(it), size_mark(it.info), cmp) + test_suffix
             names = taken_in(d)
             prev = it.prev.get("output", "") if it.prev else ""
             prev_stem = Path(prev).stem
             prev_dir = Path(prev).parent.as_posix() if prev else ""
             own = bool(it.prev) and it.prev.get("status") in (DONE, DISCARDED_LARGER)
             if prev and not self.opt.test_seconds and prev_dir in (d or ".",) \
-                    and (prev_stem == base or prev_stem.startswith(base + "_")) \
+                    and core(prev_stem) == core(base) \
                     and prev_stem.lower() not in on_disk[d] and (own or prev_stem.lower() not in names):
-                stem = prev_stem          # same source before, and its output is gone: use the name again
-                names.discard(stem.lower())
+                # same source before, and its output is gone: use the name again
+                stem = without_cmp(prev_stem) + (f"_{CMP}" if without_cmp(base) != base else "")
+                names.discard(prev_stem.lower())
             else:
-                stem = dedupe(base, names)
+                # quick tests and complete runs do not take numbers from each other
+                stem = dedupe(base, {n for n in names if bool(test.search(n)) == bool(test_suffix)})
             names.add(stem.lower())
             e = it.src.suffix.lower() if it.q_plan == "copy" else ext     # a copied original keeps its format
             it.out_rel = f"{d}/{stem}{e}" if d else f"{stem}{e}"
@@ -1227,7 +1258,7 @@ class BatchRunner:
                 status = DISCARDED_LARGER
             elif self.larger == "copy":
                 enc_size = out_size
-                new_rel = PurePosixPath(it.out_rel).with_suffix(it.src.suffix.lower()).as_posix()
+                new_rel = self._copy_rel(it).as_posix()
                 new_path = self.out_dir / new_rel
                 try:
                     self._remove_own(out_path)
@@ -1263,6 +1294,12 @@ class BatchRunner:
         if not self._is_own(path):
             raise RuntimeError(f"{path.name} 已经不是刚才压出来的文件，没有删除")
         path.unlink()
+
+    def _copy_rel(self, it: Item) -> PurePosixPath:
+        """Where the original goes when it takes the place of its encode: it was not compressed, so no CMP."""
+        rel = PurePosixPath(it.out_rel)
+        stem = rel.stem if made_by_ffmpeg(it.info) else without_cmp(rel.stem)
+        return rel.with_name(stem + it.src.suffix.lower())
 
     def _copy_source(self, it: Item, out_path: Path) -> Path:
         """Copy the original unchanged to out_path (through a .partial name), keeping its file times.
@@ -1314,7 +1351,7 @@ class BatchRunner:
         if self.larger == "discard":
             res.notes.append("没有输出")
         else:
-            rel = PurePosixPath(it.out_rel).with_suffix(it.src.suffix.lower())
+            rel = self._copy_rel(it)
             try:
                 path = self._copy_source(it, self.out_dir / rel)
                 it.out_rel = (rel.parent / path.name).as_posix()
@@ -1522,7 +1559,7 @@ class BatchRunner:
 
     def _measure_only(self, it: Item, out_path: Path, check: Dict[str, Any]):
         """CQ by hand, with the measurement asked for: note the VMAF of the finished file, change nothing."""
-        if it.cls.auto_type in ("HDR", "HLG", "DV") or it.cls.base in ("HDR", "HLG"):
+        if it.cls.hdr:
             self.rep.info("  HDR 不测 VMAF")
             return
         self._whole_vmaf(it, out_path, check, "测 VMAF")
