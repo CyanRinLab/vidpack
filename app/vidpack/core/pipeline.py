@@ -87,6 +87,7 @@ class JobOptions:
     force_predict: bool = False           # prediction: measure again even when an earlier one still fits
     verify: bool = True                   # decode every finished file completely and compare it with the original
 
+    gopro_data: bool = True               # keep the data track of GoPro videos (gyroscope, GPS)
     write_tag: bool = True                # one line in the metadata of the finished file: how it was made (core/tag.py)
 
     def __post_init__(self):
@@ -128,6 +129,7 @@ class Item:
     quality: int = 0                     # preset quality + 4:2:2 bonus + offset
     bonus: int = 0
     out_chroma: str = "420"              # what the output will have
+    gyro_kept: bool = False              # the GoPro data track is in the output
     encoder_label: str = ""              # e.g. "NVENC HEVC CQ 29"
     q_plan: str = "preset"               # preset | auto | short | hdr | manual | copy
     window: Optional[Tuple[int, int]] = None   # auto: search this span first (history median +-2)
@@ -1066,6 +1068,10 @@ class BatchRunner:
         for k, s in enumerate(subs):               # the other tracks that MP4 can hold
             a_maps += ["-map", f"0:{s['index']}"]
             a_args += [f"-c:s:{k}", "copy" if s.get("codec_name") == "mov_text" else "mov_text"]
+        gyro = verify.gyro_track(info)
+        if gyro and opt.gopro_data:
+            a_maps += ["-map", f"0:{gyro['index']}"]
+            a_args += ["-c:d", "copy"]
 
         v = info.video
         desc = (f"{v.get('codec_name')} {v.get('width')}x{v.get('height')} {info.pix_fmt} {info.fps:.2f}fps "
@@ -1314,6 +1320,14 @@ class BatchRunner:
             else:
                 res.notes.append("输出不比原文件小，保留原文件可能更好")
                 rep.warning("  输出不比原文件小，保留原文件可能更好。")
+        if gyro and res.encoder != "直接复制" and status == DONE:
+            if it.gyro_kept:
+                res.notes.append(verify.GYRO_KEPT)
+                rep.info(f"  {verify.GYRO_KEPT}")
+            else:
+                why = "GoPro 数据轨（gpmd）保留失败" if opt.gopro_data else "按选项没有保留 GoPro 数据轨（gpmd）"
+                res.notes.append(f"{why}：{verify.GYRO_GONE}")
+                rep.warning(f"  {res.notes[-1]}")
         if not opt.test_seconds:
             more = {"encoder": res.encoder, "type": cls.type, "in_size": in_size,
                     "out_size": out_size if status == DONE else 0}
@@ -1903,6 +1917,13 @@ class BatchRunner:
         return proc.returncode, "".join(err_lines)
 
     # ------------------------------------------------------------------ checks
+    def _check_gyro(self, it: Item, out: MediaInfo):
+        """Is the GoPro data track in the finished file? Its loss is a warning, not a failure (a quick test holds
+        only a part of it)."""
+        if verify.gyro_track(it.info) and self.opt.gopro_data:
+            it.gyro_kept = verify.gyro_track(out) is not None if self.opt.test_seconds else \
+                verify.same_gyro(self.tools.ffmpeg, it.info, out)
+
     def _verify(self, it: Item, out_path: Path, expect: float, res: FileResult, n_audio: int,
                 n_subs: int) -> List[str]:
         """Compare a finished file with its original (see vidpack/verify.py). Returns what makes it unacceptable;
@@ -1921,6 +1942,7 @@ class BatchRunner:
                 return [f"成品读不出来：{e}"]
             warn(f"输出无法读取，没有检查：{e}")
             return []
+        self._check_gyro(it, out_info)
         if verify.has_cover(info):
             note = "封面图保留（ExifTool 当作标签复制）" if verify.has_cover(out_info) \
                 else f"按清单丢弃：{verify.COVER_LABEL}"
@@ -1988,6 +2010,9 @@ class BatchRunner:
         failed = [r.rel_source for r in s.results if r.status == ST_FAILED]
         if failed:
             rep.error("失败：" + "，".join(failed))
+        gyro = [r.rel_source for r in s.results if any(verify.GYRO_GONE in n for n in r.notes)]
+        if gyro:
+            rep.warning(f"陀螺仪和 GPS 数据没有保留到成品里（只在原片里有）：{'，'.join(gyro)}")
         for r in s.results:
             if r.status == ST_CHECK:
                 rep.error(f"！！{r.rel_source}：" + "；".join(r.notes))

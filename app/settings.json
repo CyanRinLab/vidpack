@@ -53,7 +53,9 @@
     {"match": "ZV-E1", "code": "ZE1"},
     {"match": "NIKON Z 7_2", "code": "Z72"},
     {"match": "Z7 II", "code": "Z72"},
-    {"match": "Z7II", "code": "Z72"}
+    {"match": "Z7II", "code": "Z72"},
+    {"match": "HERO10 Black", "code": "H10"},
+    {"match": "HERO", "code": "GPR"}
   ],
 
   "make_fallback": {
@@ -71,8 +73,8 @@
   },
 
   "creation_time_is_local": {
-    "_comment": "Device codes whose QuickTime creation_time holds local time instead of UTC. Only used when no better capture time (Apple creationdate, EXIF DateTimeOriginal) exists.",
-    "codes": []
+    "_comment": "Device codes whose QuickTime creation_time holds local time instead of UTC. Only used when no better capture time (Apple creationdate, EXIF DateTimeOriginal) exists. GoPro cameras write the time of their own clock.",
+    "codes": ["H10", "GPR"]
   },
 
   "log_detection": [
@@ -91,7 +93,7 @@
   },
 
   "streams": {
-    "_comment": "Streams that may be left out of the output, by codec tag or codec name; each one dropped is noted in the record. attached_pic = cover picture, djmd / dbgi = DJI data tracks. Any other data track, a second video track, or a subtitle track MP4 cannot hold makes the file fail its check. Text subtitles and timecode are kept.",
+    "_comment": "Streams that may be left out of the output, by codec tag or codec name; each one dropped is noted in the record. attached_pic = cover picture, djmd / dbgi = DJI data tracks. The GoPro data track (gpmd) has an option of its own. Any other data track, a second video track, or a subtitle track MP4 cannot hold makes the file fail its check. Text subtitles and timecode are kept.",
     "drop": ["djmd", "dbgi", "attached_pic"]
   },
 

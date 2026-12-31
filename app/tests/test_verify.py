@@ -103,7 +103,7 @@ class TestRules(unittest.TestCase):
         self.assertEqual(plan(s("subtitle", "subrip"), s("subtitle", "mov_text", "tx3g")), (0, 2, 0))
         self.assertEqual(plan(s("subtitle", "hdmv_pgs_subtitle")), (0, 0, 1))
         self.assertEqual(plan(second), (0, 0, 1))
-        self.assertEqual(plan(s("data", "", "gpmd")), (0, 0, 1))
+        self.assertEqual(plan(s("data", "", "camm")), (0, 0, 1))
 
     def test_trimmed_original_is_not_damaged(self):
         """Trimmed without re-encoding: the header counts frames that are hidden, all of them are there."""

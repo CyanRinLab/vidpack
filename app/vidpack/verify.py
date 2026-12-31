@@ -17,7 +17,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .core.probe import MediaInfo, ProbeError, ffprobe_json, first_video_stream, to_float
 from .core.quality import has_nvdec
@@ -26,6 +26,9 @@ from .core.tools import run
 TIME_TOLERANCE = 0.1          # seconds, or one frame when that is longer
 VFR_FRAMES = 1                # frames a variable-frame-rate file may differ by; others must match exactly
 OUTPUT_BITS = 10
+GPMD = "gpmd"                       # data track of GoPro cameras: gyroscope, accelerometer, GPS
+GYRO_KEPT = "GoPro 数据轨（gpmd）已保留：陀螺仪、GPS"
+GYRO_GONE = "成品里没有陀螺仪和 GPS 数据，不能再用它做后期防抖；需要时请留着原片"
 COVER = "attached_pic"        # name of cover pictures in settings.json streams.drop
 COVER_LABEL = "封面图"
 TEXT_SUBTITLES = {"mov_text", "subrip", "srt", "ass", "ssa", "webvtt", "text"}
@@ -191,9 +194,28 @@ def has_cover(info: MediaInfo) -> bool:
     return any(s.get("codec_type") == "video" and first_video_stream([s]) is None for s in info.streams)
 
 
+def gyro_track(info: MediaInfo) -> Optional[Dict[str, Any]]:
+    """The GoPro data track, or None."""
+    return next((s for s in info.streams if str(s.get("codec_tag_string") or "").lower() == GPMD), None)
+
+
+def same_gyro(ffmpeg: str, src: MediaInfo, out: MediaInfo) -> bool:
+    """Is the GoPro data track in both files, byte for byte? Fast: the pictures are skipped, not read."""
+    def digest(info: MediaInfo) -> str:
+        track = gyro_track(info)
+        if track is None:
+            return ""
+        r = run([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-i", str(info.path), "-map", f"0:{track['index']}",
+                 "-c", "copy", "-f", "hash", "-hash", "md5", "-"])
+        return r.stdout.strip() if r.returncode == 0 else ""
+    a = digest(src)
+    return bool(a) and a == digest(out)
+
+
 def stream_plan(info: MediaInfo, drop: Sequence[str]) -> Tuple[List[str], List[Dict[str, Any]], List[str]]:
     """(dropped on purpose, subtitle streams to keep, streams that cannot be kept) for everything that is not
-    audio or the main video. drop = settings.json streams.drop. Timecode is kept by FFmpeg by itself."""
+    audio or the main video. drop = settings.json streams.drop. Timecode is kept by FFmpeg by itself;
+    the GoPro data track is up to the option gopro_data (gyro_track)."""
     allowed = {str(x).lower() for x in drop}
     dropped, subs, bad = [], [], []
     for s in info.streams:
@@ -202,7 +224,7 @@ def stream_plan(info: MediaInfo, drop: Sequence[str]) -> Tuple[List[str], List[D
             continue
         codec = str(s.get("codec_name") or "").lower()
         tag = str(s.get("codec_tag_string") or "").lower()
-        if tag == "tmcd":
+        if tag in ("tmcd", GPMD):
             continue
         if kind == "video":
             # what first_video_stream() passes over is a picture, not a second video

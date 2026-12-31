@@ -67,7 +67,7 @@ class TestClipsOnCpu(test_safety.Real):
             return
         if want in ("check", "copied"):
             self.assertEqual(test_safety.sha(r.output), self.before[self.src / name])
-            self.assertRegex(notes, {"odd_size.mp4": "317x179", "data_gpmd.mp4": "gpmd", "two_videos.mp4": "第二条"}[name])
+            self.assertRegex(notes, {"odd_size.mp4": "317x179", "data_camm.mp4": "camm", "two_videos.mp4": "第二条"}[name])
             return
         # measured here once more, independently of vidpack/verify.py
         src, out = self.streams(self.src / name), self.streams(r.output)
@@ -77,7 +77,7 @@ class TestClipsOnCpu(test_safety.Real):
         count = lambda ss, kind: sum(1 for s in ss if s["codec_type"] == kind)
         for kind in ("audio", "subtitle"):
             self.assertEqual(count(src, kind), count(out, kind), kind)
-        tail = {"data_djmd.mp4": "按清单丢弃：数据轨（djmd）", "p422_10bit.mov": "4:2:2 → 4:2:0", "bits12.mp4": "12-bit → 10-bit"}
+        tail = {"data_djmd.mp4": "按清单丢弃：数据轨（djmd）", "data_gpmd.mp4": "（gpmd）已保留", "p422_10bit.mov": "4:2:2 → 4:2:0", "bits12.mp4": "12-bit → 10-bit"}
         if name == "cover.mp4":                 # ExifTool carries it over as a tag
             kept = any(s["disposition"]["attached_pic"] for s in out)
             self.assertEqual(kept, bool(TOOLS.exiftool))

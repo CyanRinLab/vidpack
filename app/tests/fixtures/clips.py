@@ -46,12 +46,12 @@ def make_all(ffmpeg, folder: Path):
         ff("subtitles.mkv", *video(), *tone(), "-i", str(folder / "s.srt"), "-map", "0", "-map", "1", "-map", "2",
            *H264, *AAC, "-c:s", "srt")
         # FFmpeg writes no data tracks of its own: turn a subtitle track into one
-        for tag in (b"djmd", b"gpmd"):
+        for tag in (b"djmd", b"gpmd", b"camm"):
             t = ff(f"tmp_{tag.decode()}.mp4", *video(), *tone(), "-i", str(folder / "s.srt"), "-map", "0", "-map", "1",
                    "-map", "2", *H264, *AAC, "-c:s", "mov_text")
             change(t, f"data_{tag.decode()}.mp4", lambda b, tag=tag: b.replace(b"tx3g", tag).replace(b"sbtl", b"meta"))
         (folder / "s.srt").unlink()
-        want.update({"subtitles.mkv": "ok", "data_djmd.mp4": "ok", "data_gpmd.mp4": "check"})
+        want.update({"subtitles.mkv": "ok", "data_djmd.mp4": "ok", "data_gpmd.mp4": "ok", "data_camm.mp4": "check"})
 
     def turned():
         t = ff("tmp_turned.mp4", *video(), *tone(), *H264, *AAC)
