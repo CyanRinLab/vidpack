@@ -73,6 +73,7 @@ vidpack.cmd     → menu.py ┘                   ├→ core/pipeline.py（Batc
 | `core/tag.py`、`exiftool_vidpack.config` | 成品里的处理标签；让 ExifTool 认识 `vidpack` 这个键 |
 | `core/manifest.py` | 续跑清单 `logs/manifests/<文件夹名>_<路径哈希>.json`，每个输出文件夹一份：哪些已经压过。换电脑时要一起带走，否则已压过的视频会重新压缩。旧版本放在输出文件夹里的 `vidpack_manifest.json` 由正式压缩迁移 |
 | `core/history.py` | `logs/` 里的处理记录（sqlite、csv）和素材统计 |
+| `core/project_info.py` | 把压缩汇总写进项目文件夹 `_info.json` 的 `extra.vidpack`，只通过 `folder-naming` skill 的脚本写 |
 | `core/identity.py` | 文件指纹和设置哈希：旧预测还能不能用 |
 | `core/config.py`、`tools.py`、`filters.py`、`events.py` | 读设置；找 FFmpeg / ExifTool；滤镜链；事件 |
 
@@ -109,9 +110,10 @@ vidpack.cmd     → menu.py ┘                   ├→ core/pipeline.py（Batc
 | CQ 的合法范围、超出校准范围的提示、撞限 | `core/backends.py` 的 `LEGAL_Q`；`pipeline.py` 的 `_cq_range`、`limit_hit` |
 | 整片校验和降档 | `core/quality.py` 的 `low_frame_spots`、`step_down`；`pipeline.py` 的 `_full_check`、`_reencode` |
 | 成品检查的规则 | `verify.py` 的 `header_problems`、`decoded_problems`、`check_source` |
-| 哪些流可以丢 | `settings.json` 的 `streams.drop` |
+| 哪些流可以丢 | `settings.json` 的 `streams.drop`；GoPro 的 `gpmd` 由选项 `gopro_data` 决定，核对在 `verify.py` 的 `same_gyro` |
 | 新相机的 3 位代码 | `settings.json` 的 `devices` |
-| 文件名格式 | `settings.json` 的 `naming`；拍摄时间的来源在 `core/naming.py` 的 `capture_time` |
+| 文件名格式 | `settings.json` 的 `naming`；拍摄时间的来源在 `core/naming.py` 的 `capture_time`，名字里用什么日期和时间在 `name_time`，重名在 `dedupe`。规则跟用户的 `folder-naming` skill 一致，相机代码也以它的名称表为准 |
+| `_info.json` 里写什么 | `core/project_info.py` 的 `summary`；脚本限制最多 10 项 |
 | 音轨复制还是转码 | `presets.json` 的 `audio`；`pipeline.py` 的 `_audio_plan` |
 | 色度抽样，哪个编码器支持什么 | `core/backends.py` 的 `PIX_FMTS`、`used_chroma` |
 | 处理标签里写什么 | `pipeline.py` 的 `_tag_text`；绝不能写用户名、路径、原文件名 |
@@ -121,7 +123,7 @@ vidpack.cmd     → menu.py ┘                   ├→ core/pipeline.py（Batc
 
 - 改了选样片或达标规则，把 `core/identity.py` 的 `SEARCH_VERSION` 加 1，否则会沿用旧规则的预测。
 - 新设置如果影响 CQ 的选择，加进 `AUTO_KEYS`；不影响的不要加。
-- 输出文件夹里只放视频，别的文件都写进 `logs/`。创建 `Manifest` 只读取；移动、改名文件只在 `prepare()` 里，正式压缩才调用。
+- 输出文件夹里只放视频，别的文件都写进 `logs/`。唯一的例外是项目文件夹的 `_info.json`。创建 `Manifest` 只读取；移动、改名文件只在 `prepare()` 里，正式压缩才调用。
 - 写输出文件一律走 `_claim` / `_publish` / `_remove_own` 这几个函数，不要自己写改名或删除。它们保证不覆盖、不误删。
 - VMAF 按帧序号对齐，不按时间戳；可变帧率素材靠这个才不会错位。
 - 界面、日志里的大小都是 1024 进制，写 MiB / GiB。
@@ -139,11 +141,14 @@ py -3 -m unittest discover tests
 
 Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PYTHONUTF8=1`。
 
-共 247 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
+共 277 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
 
 | 测试文件 | 覆盖什么 |
 |---|---|
-| `test_core.py` | 命名、选项表、清单、搜索和低分帧规则 |
+| `test_gopro.py` | GoPro 数据轨：保留、不保留、没能保留时的提示 |
+| `test_naming.py` | 文件名：横竖、尺寸、CMP、编号、同一秒、原名里的日期 |
+| `test_project_info.py` | 项目文件夹的压缩汇总 |
+| `test_core.py` | 拍摄时间、选项表、清单、搜索和低分帧规则 |
 | `test_predict.py` | 预测、预测的沿用（用假编码，很快） |
 | `test_robust.py`、`test_faults.py` | 中途停止、磁盘满、文件损坏等故障 |
 | `test_manifest.py` | 续跑清单：位置、迁移、损坏、读不了、同一文件夹的不同写法 |
@@ -167,6 +172,7 @@ Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PY
 | “最复杂”样片按码率选，对恒定码率素材几乎是随机的 | 为了速度没有改，靠整片校验兜底 |
 | 为了一小段难画面，整个视频可能用很低的 CQ，体积大增而没有提醒 | 讨论过，没有定规则 |
 | 压完比原片大时才换成原片，前面的时间白花 | 实际遇到过，没有讨论过改法 |
+| DJI 的数据轨 `djmd`、`dbgi` 不保留。GoPro 的 `gpmd` 可以原样复制，DJI 的没有试过 | 没有做 |
 | 默认输出 4:2:0，4:2:2 原片的色度细节会减少，VMAF 看不出来 | 可以用“色度抽样”保留 |
 | H.264 / HEVC 的部分损坏在解码时不报错，查不出来 | 格式本身的限制 |
 | 没有时区的拍摄时间按这台电脑的时区换算，在别的时区拍的会差几小时 | 没有改 |
