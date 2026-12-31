@@ -14,6 +14,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from .tools import run
 
 
+CONFIG = Path(__file__).with_name("exiftool_vidpack.config")
+
+
 class ExifTool:
     def __init__(self, exe: Optional[str]):
         self.exe = exe
@@ -22,8 +25,10 @@ class ExifTool:
     def available(self) -> bool:
         return bool(self.exe)
 
-    def execute(self, args: Sequence[str], timeout: Optional[float] = None) -> Tuple[int, str, str]:
-        """Run exiftool with args (one per line in an argfile). Returns (code, stdout, stderr)."""
+    def execute(self, args: Sequence[str], timeout: Optional[float] = None,
+                own_keys: bool = False) -> Tuple[int, str, str]:
+        """Run exiftool with args (one per line in an argfile). Returns (code, stdout, stderr).
+        own_keys: also know vidpack's own key. The files in args must then be absolute paths."""
         if not self.exe:
             return 127, "", "exiftool not available"
         fd, argfile = tempfile.mkstemp(prefix="vidpack_exif_", suffix=".args")
@@ -33,7 +38,12 @@ class ExifTool:
                     if "\n" in a:
                         raise ValueError("exiftool argument contains a newline")
                     fh.write(a + "\n")
-            r = run([self.exe, "-@", argfile], timeout=timeout)
+            kw = {"timeout": timeout}
+            cmd = [self.exe]
+            if own_keys:       # must be the first argument; by its bare name, so that no path is on the command line
+                cmd += ["-config", CONFIG.name]
+                kw["cwd"] = str(CONFIG.parent)
+            r = run([*cmd, "-@", argfile], **kw)
             return r.returncode, r.stdout, r.stderr
         finally:
             try:

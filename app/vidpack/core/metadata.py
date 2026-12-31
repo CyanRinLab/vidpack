@@ -23,19 +23,28 @@ MAP_TO_XMP = ["-XMP-tiff:all<all", "-XMP-exif:all<all", "-XMP-exifEX:all<all", "
               "-Keys:GPSCoordinates<GPSPosition"]
 
 
-def copy_tags(et: ExifTool, src: Path, dst: Path, comment: str, map_to_xmp: bool = True) -> Optional[str]:
-    """exiftool -tagsFromFile src -all:all -overwrite_original dst (+ mappings). None if OK, else error."""
+def copy_tags(et: ExifTool, src: Path, dst: Path, map_to_xmp: bool = True, tag: Optional[str] = None) -> Optional[str]:
+    """exiftool -tagsFromFile src -all:all -overwrite_original dst (+ mappings). None if OK, else error.
+    tag: the processing tag, written in the same go."""
     # Mappings come first: in ExifTool the later copy wins, so tags the source already has in
     # the same group (e.g. an iPhone's Keys:GPSCoordinates with altitude) override the mapping.
-    args = ["-m", "-q", "-q", "-tagsFromFile", str(src)]
+    args = ["-m", "-q", "-q", "-tagsFromFile", os.path.abspath(src)]
     if map_to_xmp:
         args += MAP_TO_XMP
     args += ["-all:all", *EXCLUDE]
-    if comment:
-        args.append(f"-Keys:Comment={comment}")
-    args += ["-overwrite_original", str(dst)]
+    if tag:
+        args.append(f"-Keys:Vidpack={tag}")
+    return _write(et, args, dst, own_keys=bool(tag))
+
+
+def remove_tag(et: ExifTool, dst: Path) -> Optional[str]:
+    """Take the processing tag out again. None if OK, else error."""
+    return _write(et, ["-m", "-q", "-q", "-Keys:Vidpack="], dst, own_keys=True)
+
+
+def _write(et: ExifTool, args: List[str], dst: Path, own_keys: bool) -> Optional[str]:
     try:
-        code, out, err = et.execute(args, timeout=1800)
+        code, out, err = et.execute([*args, "-overwrite_original", os.path.abspath(dst)], timeout=1800, own_keys=own_keys)
     except (OSError, RuntimeError, ValueError) as e:
         return str(e)
     if code != 0:

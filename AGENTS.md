@@ -70,6 +70,7 @@ vidpack.cmd     → menu.py ┘                   ├→ core/pipeline.py（Batc
 | `core/backends.py` | 编码器（NVENC / CPU）检测、AQ 参数 |
 | `core/probe.py`、`classify.py`、`naming.py` | 读文件信息；判断 HDR / Log / 设备；拍摄时间和文件名 |
 | `core/metadata.py`、`exiftool.py` | 元数据复制和核对 |
+| `core/tag.py`、`exiftool_vidpack.config` | 成品里的处理标签；让 ExifTool 认识 `vidpack` 这个键 |
 | `core/manifest.py` | 输出文件夹里的续跑清单 `vidpack_manifest.json`：哪些已经压过 |
 | `core/history.py` | `logs/` 里的处理记录（sqlite、csv）和素材统计 |
 | `core/identity.py` | 文件指纹和设置哈希：旧预测还能不能用 |
@@ -83,7 +84,7 @@ vidpack.cmd     → menu.py ┘                   ├→ core/pipeline.py（Batc
 2. 独占创建 `<名>.partial.mp4`；已经存在就拒绝，不碰它。
 3. 完整解码原片。损坏就报错，不输出也不复制。
 4. 定 CQ：用预设，或手动指定的值（不加任何偏移），或沿用预测，或自动寻找（5 段样片试编码并测 VMAF）。HDR 不自动寻找，用预设。
-5. 完整编码，复制元数据。
+5. 完整编码，复制元数据，同一步写处理标签（比原片小的才写）。
 6. 成品检查：完整解码，和原片对比帧数、时长、音轨、色彩等。通过才改成正式名字；没通过的移到 `logs/failed/`，输出位置放原片。
 7. 自动寻找开着时做整片 VMAF 校验。1 秒内低分帧太多就降 1～2 档，完整重压一次，再做一次成品检查。
 8. 不比原片小就按设置处理（默认换成原片副本）。写清单和处理记录。
@@ -113,6 +114,7 @@ vidpack.cmd     → menu.py ┘                   ├→ core/pipeline.py（Batc
 | 文件名格式 | `settings.json` 的 `naming`；拍摄时间的来源在 `core/naming.py` 的 `capture_time` |
 | 音轨复制还是转码 | `presets.json` 的 `audio`；`pipeline.py` 的 `_audio_plan` |
 | 色度抽样，哪个编码器支持什么 | `core/backends.py` 的 `PIX_FMTS`、`used_chroma` |
+| 处理标签里写什么 | `pipeline.py` 的 `_tag_text`；绝不能写用户名、路径、原文件名 |
 | 滤镜、LUT | `core/filters.py` |
 
 改动时别忘了：
@@ -136,7 +138,7 @@ py -3 -m unittest discover tests
 
 Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PYTHONUTF8=1`。
 
-共 214 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
+共 231 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
 
 | 测试文件 | 覆盖什么 |
 |---|---|
@@ -146,6 +148,7 @@ Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PY
 | `test_safety.py` | 不碰原片、不覆盖文件 |
 | `test_verify.py` | 成品检查的规则 |
 | `test_material.py`、`test_chroma.py` | 手动指定素材类型；色度抽样 |
+| `test_tag.py` | 处理标签：内容、隐私、哪些文件不写 |
 | `test_cq_mode.py` | 手动 CQ、搜索范围、撞限、试编码次数上限 |
 | `test_ffmpeg.py`、`test_fixtures.py` | 真实 FFmpeg + 临时生成的各种怪片段 |
 

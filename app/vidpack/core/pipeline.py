@@ -11,10 +11,11 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from time import monotonic
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .. import __version__, verify
 from . import backends, compare, metadata, quality
+from . import tag as tagging
 from .classify import Classification, classify
 from .config import default_paths, load_presets, load_settings, logs_dir
 from .events import (ERROR, WARNING, ST_CANCELLED, ST_CHECK, ST_FAILED, ST_LARGER, ST_OK, ST_SKIPPED, BatchFinished,
@@ -36,6 +37,14 @@ FAILED_DIR = "failed"                  # in logs/: outputs that failed their che
 
 CQ_MODES = ("preset", "auto", "manual")
 LARGER_BELOW = 20                      # by hand below this CQ: the result may well be larger than the original
+
+
+@dataclass
+class Tag:
+    """The processing tag of the output being made (core/tag.py)."""
+    id: Optional[str] = None             # None: this output gets no tag
+    written: bool = False
+    problem: str = ""
 
 
 class SourceProblem(RuntimeError):
@@ -75,6 +84,8 @@ class JobOptions:
     exact_predict: bool = False           # prediction: also the whole-file check on a temporary encode
     force_predict: bool = False           # prediction: measure again even when an earlier one still fits
     verify: bool = True                   # decode every finished file completely and compare it with the original
+
+    write_tag: bool = True                # one line in the metadata of the finished file: how it was made (core/tag.py)
 
     def __post_init__(self):
         if self.cq_mode not in CQ_MODES:
@@ -128,6 +139,7 @@ class Item:
     fingerprint: Optional[str] = None    # see core/identity.py
     settings_hash: str = ""
     decoded: Optional[verify.Decoded] = None   # the original, decoded completely (before the encode)
+    tag: "Tag" = field(default_factory=lambda: Tag())
 
     @property
     def copy_reason(self) -> str:
@@ -637,7 +649,7 @@ class BatchRunner:
         if self.et.available:
             rep.info(f"exiftool: {self.tools.exiftool}")
         else:
-            rep.warning("找不到 exiftool：跳过元数据补写（tools/exiftool/exiftool.exe 或 PATH）。")
+            rep.warning("找不到 exiftool：跳过元数据补写和处理标签（tools/exiftool/exiftool.exe 或 PATH）。")
 
         if plan is None:
             plan = self._make_plan(in_dir, out_dir)
@@ -799,25 +811,81 @@ class BatchRunner:
         self.rep.emit(FileFinished(idx, res))
         return res
 
-    def _copy_tags(self, it: Item, tmp_path: Path, comment: str, res: FileResult):
-        """ExifTool: tags of the original into the .partial file. A failure is only a warning; ExifTool's own
-        temporary file, which it leaves behind when it is killed, is removed if this run made it."""
-        meta_cfg = self.settings.get("metadata", {})
-        if not (self.et.available and meta_cfg.get("exiftool_copy", True)):
-            return
-        left = tmp_path.with_name(tmp_path.name + "_exiftool_tmp")
+    def _exiftool_on(self, path: Path, write: Callable[[], Optional[str]]) -> Optional[str]:
+        """Let ExifTool change a file of this run. Its temporary file, which it leaves behind when it is
+        killed, is removed if this run made it."""
+        left = path.with_name(path.name + "_exiftool_tmp")
         mine = not os.path.lexists(left)
         try:
-            e = metadata.copy_tags(self.et, it.src, tmp_path, comment, meta_cfg.get("map_to_xmp", True))
+            return write()
         finally:
             if mine and left.exists():
                 try:
                     left.unlink()
                 except OSError:
                     pass
+
+    def _copy_tags(self, it: Item, tmp_path: Path, res: FileResult, q: int):
+        """ExifTool: tags of the original and the processing tag into the .partial file. A failure is only a
+        warning. A file that is not smaller than the original gets no processing tag."""
+        meta_cfg = self.settings.get("metadata", {})
+        it.tag = Tag()
+        text = None
+        smaller = lambda: tmp_path.stat().st_size < self._in_size(it)
+        if self.opt.write_tag and smaller():
+            it.tag.id = tagging.new_id()
+            text = self._tag_text(it, q)
+        if not (self.et.available and meta_cfg.get("exiftool_copy", True)):
+            if text:
+                it.tag.problem = "没写：需要 ExifTool"
+            return
+        e = self._exiftool_on(tmp_path, lambda: metadata.copy_tags(self.et, it.src, tmp_path,
+                                                                   meta_cfg.get("map_to_xmp", True), text))
         if e:
             self.rep.warning(f"  ExifTool 补写元数据失败：{e}")
             res.notes.append(f"ExifTool 失败：{e}")
+        it.tag.written = bool(text)
+        if text and not smaller():               # the copied tags made it just as large as the original
+            self._remove_tag(it, tmp_path)
+
+    def _remove_tag(self, it: Item, path: Path):
+        if not it.tag.written:
+            return
+        e = self._exiftool_on(path, lambda: metadata.remove_tag(self.et, path))
+        if e:
+            self.rep.warning(f"  没能去掉处理标签：{e}")
+        it.tag = Tag()
+
+    def _tag_text(self, it: Item, q: int) -> str:
+        """What the finished file says about itself. Nothing about the user, the computer or the original's name."""
+        args, c, cls = [str(a) for a in self.template(it)], self.auto_cfg, it.cls
+        speed = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "-preset"), None)
+        auto = it.q_plan == "auto"
+        hit = {TOP: "upper", BOTTOM: "lower", None: "none"}[self.limit_hit(q)]
+        return tagging.build(
+            vidpack=tagging.version(), id=it.tag.id, date=tagging.today(), encoder=backends._encoder_of(args),
+            preset=self.preset_key + (f"/{speed}" if speed else ""), chroma=it.out_chroma, type=cls.type,
+            type_source="manual" if cls.manual else "auto",
+            cq_mode=it.q_plan if it.q_plan in CQ_MODES else "preset",       # short videos and HDR are not searched
+            cq_range=f"{c['lo']}-{c['hi']}" if auto else None, cq=q, limit=hit if auto else None,
+            search=SEARCH_VERSION if auto else None)
+
+    def _check_tag(self, it: Item, format_tags: Dict[str, str], res: FileResult):
+        """Is the processing tag really there? If not, that is noted and the file stays as it is."""
+        if not (it.tag.written and self.opt.verify):
+            return
+        found = tagging.read(format_tags)
+        if not found:
+            it.tag.problem = "没写好：成品里没有"
+        elif tagging.parse(found).get("id") != it.tag.id:
+            it.tag.problem = "没写好：记录编号对不上"
+        if it.tag.problem:
+            self.rep.info(f"  处理标签{it.tag.problem}（不影响视频，文件照常保留）")
+
+    def _in_size(self, it: Item) -> int:
+        """Size of the original; in a quick test of the same part of it, estimated."""
+        n, d = self.opt.test_seconds, it.info.duration
+        return int(it.stat.st_size * n / d) if n and d > n else it.stat.st_size
 
     def _set_times(self, it: Item, path: Path):
         try:
@@ -1018,7 +1086,6 @@ class BatchRunner:
             res.notes.append(f"需肉眼检查：{check['eye']}")
         res.quality = q
         res.encoder = self._label(q)
-        comment = f"Original filename: {it.src.name}"
 
         def make_cmd(qq: int, reuse_: Optional[Path]) -> List[str]:
             """The whole encode command at quality qq (also used for a step-down re-encode)."""
@@ -1031,7 +1098,7 @@ class BatchRunner:
                 delay = ["-itsoffset", f"{info.video_delay:.6f}"] if info.video_delay > 0 else []
                 cmd += [*delay, "-i", str(reuse_), "-noautorotate", "-i", str(it.src), "-map", "0:v:0"]
                 cmd += [m.replace("0:", "1:", 1) if m.startswith("0:") else m for m in a_maps]
-                cmd += ["-c:v", "copy"] + a_args + ["-map_metadata", "1", "-metadata", f"comment={comment}"]
+                cmd += ["-c:v", "copy"] + a_args + ["-map_metadata", "1"]
             else:
                 cmd += ["-noautorotate", "-i", str(it.src)]
                 if opt.test_seconds:
@@ -1039,10 +1106,9 @@ class BatchRunner:
                 cmd += ["-map", f"0:{v['index']}"] + a_maps
                 if vf:
                     cmd += ["-vf", vf]
-                cmd += v_args + color_args + a_args + ["-fps_mode", "passthrough", "-map_metadata", "0",
-                                                      "-metadata", f"comment={comment}"]
-            for k in info.format_tags:                 # drop language variants like comment-eng
-                if k.lower().startswith("comment-"):
+                cmd += v_args + color_args + a_args + ["-fps_mode", "passthrough", "-map_metadata", "0"]
+            for k in tagging.KEYS:                         # an original made by vidpack: its tag is not about this file
+                if k in info.format_tags:
                     cmd += ["-metadata", f"{k}="]
             cmd += ["-movflags", "+faststart" + ("+use_metadata_tags" if self._ffmpeg_keys() else ""),
                     "-f", CONTAINER_FORMAT[self.container], str(tmp_path)]
@@ -1082,7 +1148,7 @@ class BatchRunner:
             return res
 
         # ---- metadata (on the .partial file, so a final name always means a complete file) ----
-        self._copy_tags(it, tmp_path, comment, res)
+        self._copy_tags(it, tmp_path, res, q)
         res.seconds = monotonic() - t0
 
         # ---- only a file that passes gets its final name ----
@@ -1098,7 +1164,7 @@ class BatchRunner:
             if search is not None or it.pred is not None:
                 new_q = self._full_check(it, out_path, res, check)
                 if new_q is not None:
-                    out_path = self._reencode(it, idx, q, new_q, make_cmd(new_q, None), out_path, comment, expect,
+                    out_path = self._reencode(it, idx, q, new_q, make_cmd(new_q, None), out_path, expect,
                                               res, check, n_audio, len(subs))
                 self._eye_shots(it, out_path, check)
                 hit = self.limit_hit(res.quality)
@@ -1118,9 +1184,7 @@ class BatchRunner:
             res.notes.append(f"检查没有做完：{e}")
 
         out_size = out_path.stat().st_size
-        in_size = it.stat.st_size
-        if opt.test_seconds and info.duration > opt.test_seconds:
-            in_size = int(in_size * opt.test_seconds / info.duration)   # same segment, estimated
+        in_size = self._in_size(it)
         res.in_size, res.out_size = in_size, out_size
         seg = "，同一片段估算" if opt.test_seconds else ""
         took = _fmt_time(monotonic() - t_file)
@@ -1194,6 +1258,7 @@ class BatchRunner:
 
     def _keep_failed(self, it: Item, bad: Path):
         """Move an output that failed its check to logs/failed/, the latest one of each original only."""
+        self._remove_tag(it, bad)
         key = hashlib.sha1(str(it.src).lower().encode("utf-8", "replace")).hexdigest()[:8]
         folder = logs_dir(self.settings) / FAILED_DIR
         dst = folder / f"{Path(it.out_rel).stem}_{key}{bad.suffix}"
@@ -1547,14 +1612,16 @@ class BatchRunner:
                  + ("" if self.opt.predict_only else "，完整重压一次，之后不再校验"))
         return down.q
 
-    def _reencode(self, it: Item, idx: int, q0: int, q: int, cmd: List[str], out_path: Path, comment: str,
+    def _reencode(self, it: Item, idx: int, q0: int, q: int, cmd: List[str], out_path: Path,
                   expect: float, res: FileResult, check: Dict[str, Any], n_audio: int, n_subs: int) -> Path:
         """Encode the whole file again at q; replace the first output only when this one passes its check.
         Returns the file that counts now."""
         rep, w = self.rep, self.q_word
         t0 = monotonic()
+        first_tag = it.tag
 
         def keep(why: str) -> Path:
+            it.tag = first_tag
             self._drop_partial(it)
             msg = f"{why}，保留 {w} {q0} 的文件"
             rep.warning(f"  {msg}")
@@ -1576,7 +1643,7 @@ class BatchRunner:
         if not ok:
             return keep("降档重压" + ("已停止" if self.cancel.cancelled else
                                   "失败：" + ((err or "").strip().splitlines()[-1:] or ["?"])[0]))
-        self._copy_tags(it, tmp_path, comment, res)
+        self._copy_tags(it, tmp_path, res, q)
         problems = self._verify(it, tmp_path, expect, res, n_audio, n_subs)
         if problems:
             self._keep_failed(it, tmp_path)
@@ -1625,6 +1692,9 @@ class BatchRunner:
         """Write one history record. extra: column values that replace the ones worked out here."""
         info, cls, c, opt = it.info, it.cls, self.auto_cfg, self.opt
         self._identify(it)
+        tagged = it.tag.id and res.output is not None and res.encoder != "直接复制"      # not for copies of the original
+        if tagged and it.tag.written and it.tag.problem:       # without ExifTool the start of the log says it once
+            res.notes.append(f"处理标签{it.tag.problem}")
         v = info.video
         w, h = int(v.get("width") or 0), int(v.get("height") or 0)
         if it.q_plan == "auto":
@@ -1668,6 +1738,8 @@ class BatchRunner:
         rec.update(cq_mode=opt.cq_mode, manual_cq=self.manual_q, auto_lo=c["lo"] if self.auto_on else None,
                    auto_hi=c["hi"] if self.auto_on else None, search_version=SEARCH_VERSION if self.auto_on else None,
                    limit_hit=self.limit_hit(res.quality) if searched else None)
+        if tagged:
+            rec.update(record_id=it.tag.id, tag=it.tag.problem or "已写入")
         rec.update(extra or {})
         trials = [dict(q=t.q, vmaf_mean=round(t.mean, 3), vmaf_low=round(t.low, 3), sample_bytes=t.size,
                        seconds=round(t.seconds, 1),
@@ -1783,6 +1855,8 @@ class BatchRunner:
                 rep.info("  杜比视界配置已保留")
             else:
                 warn(f"杜比视界层已丢失，按 {it.cls.base} 保留")
+
+        self._check_tag(it, out_info.format_tags, res)
 
         # key metadata: capture time, GPS, make, model
         out_tags = self.et.read(out_path) if self.et.available else {}

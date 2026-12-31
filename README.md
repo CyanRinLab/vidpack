@@ -60,6 +60,7 @@ vidpack
 | 高级 | 压完比原文件大时 | **复制原片**（默认，把原片原样放进输出，扩展名不变）/ 保留并警告 / 丢弃（记下来以后不再压） |
 | 高级 | 源已高效时 | **复制原片**（默认）/ 照常压缩，见下文 |
 | 高级 | 成品检查 | **开**（默认）/ 关，见下文 |
+| 高级 | 写入处理标签 | **开**（默认）/ 关，见“元数据” |
 | 高级 | 改了设置后已完成的文件 | 跳过 / 重压（重压的成品另存为 `_2`，旧的不动） |
 | 高级 | 输入、输出文件夹 | 默认 `input/` 和 `output/`，也可以输入别的路径 |
 
@@ -155,7 +156,7 @@ py -3 -m vidpack.compare 原片.mp4 输出.mp4 --at 2:46.1 --at 44
 | `failed/` | 没通过成品检查的文件，每个原片只留最近一次，不需要可以删掉 |
 | `vidpack_errors.log` | 只有警告和错误 |
 
-每条记录包括：处理时间、原文件和输出文件名、相机、ISO、分辨率、帧率、时长、HDR 类型、原编码格式、位深、色度采样、原码率、源 bpp 和大小；编码器、基准 CQ、偏移、实际 CQ、CQ 来源、AQ、CQ 模式、手动 CQ、自动搜索下限和上限、是否撞限、搜索版本；样片位置、自动寻找耗时、每次试编码每一段的 VMAF 平均 / 第 5 百分位、卡住的片段、最低 3 帧、需肉眼检查、整片校验结果和降档（触发处、降档前 CQ、降了几档）；输出大小、压缩率、耗时、状态；vidpack、FFmpeg、显卡和驱动版本；记录类型（压缩 / 预测）、预测方式、估算输出大小、文件指纹、设置哈希。
+每条记录包括：处理时间、原文件和输出文件名、相机、ISO、分辨率、帧率、时长、HDR 类型、原编码格式、位深、色度采样、原码率、源 bpp 和大小；编码器、基准 CQ、偏移、实际 CQ、CQ 来源、AQ、CQ 模式、手动 CQ、自动搜索下限和上限、是否撞限、搜索版本；记录编号和处理标签是否写好；样片位置、自动寻找耗时、每次试编码每一段的 VMAF 平均 / 第 5 百分位、卡住的片段、最低 3 帧、需肉眼检查、整片校验结果和降档（触发处、降档前 CQ、降了几档）；输出大小、压缩率、耗时、状态；vidpack、FFmpeg、显卡和驱动版本；记录类型（压缩 / 预测）、预测方式、估算输出大小、文件指纹、设置哈希。
 
 `logs/` 在 `.gitignore` 里，绝不提交。续跑清单仍在 `output/`：它只管“哪些已经压过”。
 
@@ -201,6 +202,7 @@ py -3 -m vidpack.menu                                   # 终端菜单（和双�
 | `--larger copy\|keep\|discard` | 压完不比原文件小时：复制原片（默认）/ 保留并警告 / 删除并记下来下次不再压（旧参数 `--discard-larger`、`--keep-larger` 仍可用） |
 | `--efficient copy\|encode` | 源已是低 bpp 的 HEVC/AV1 时：直接复制原片（默认）/ 照常压缩 |
 | `--no-verify` | 关掉成品检查（默认开） |
+| `--no-tag` | 不写处理标签（默认写） |
 | `--redo-changed` | 已完成的文件如果当时的编码设置不同，就重新压（默认跳过），旧成品保留 |
 | `--chroma 422` | 色度抽样：`420`（默认）、`422`、`444`。高于原片时按原片的；编码器不支持就报错，不会悄悄改成 4:2:0 |
 | `--type LOG` | 素材类型：`auto`（默认，自动识别）、`LOG`、`SDR`，对这次的所有文件生效。只改文件名后缀、统计类别和记录，不改画面和色彩信息；要按文件夹区分，用 `settings.json` 的 `type_rules` |
@@ -244,7 +246,14 @@ py -3 -m vidpack.menu                                   # 终端菜单（和双�
 
 - FFmpeg：`-map_metadata 0`；之后 ExifTool `-tagsFromFile 源 -all:all -overwrite_original`，并把相机标签映射进 XMP 和 QuickTime Keys（MP4 存不了 EXIF / 厂商私有标签）
 - QuickTime Keys 只写一份：有 ExifTool 时由 ExifTool 写（标准位置 `moov/meta`）；没有 ExifTool 时由 FFmpeg `-movflags use_metadata_tags` 写（`settings.json` 的 `metadata.ffmpeg_metadata_tags`）
-- 原文件名写进 comment；文件系统的创建 / 修改时间照搬
+- 视频自带的备注（comment）原样保留，vidpack 不往里写东西；文件系统的创建 / 修改时间照搬
+- **处理标签**（默认开）：成品里多一个键 `vidpack`，只有一行，`键=值` 用分号隔开，例如
+  `vidpack=0.1.0+8faf5ef;id=3f9c…;date=2026-12-31;encoder=hevc_nvenc;preset=hevc-gpu/p7;chroma=420;type=LOG;type_source=manual;cq_mode=auto;cq_range=24-36;cq=31;limit=none;search=3`
+  - `id` 是随机的记录编号，处理记录里存同一个；`limit` 是有没有撞限（`none` / `upper` / `lower`）；`date` 是 UTC 日期。没有自动寻找的文件没有 `cq_range`、`limit`、`search`
+  - 不含用户名、电脑名、路径、原文件名，也没有具体时间和 VMAF
+  - 只写进 vidpack 压出来的成品。复制的原片、不比原片小而保留的成品、没通过检查的文件都不写
+  - 成品检查会核对它在不在、编号对不对；不对只写进记录，文件照常保留。需要 ExifTool，没有就不写
+  - 查看：`ffprobe -v error -show_entries format_tags 成品.mp4`（显示为 `com.apple.quicktime.vidpack`），或 `exiftool -Keys:Vidpack 成品.mp4`
 - 压完对比拍摄时间、GPS、品牌型号，有缺失或不一致就写进日志和 CSV
 
 ## 文件名

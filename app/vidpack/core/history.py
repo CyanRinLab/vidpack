@@ -53,6 +53,7 @@ COLUMNS: List[Tuple[str, str]] = [
     ("out_chroma", "输出色度"),
     ("cq_mode", "CQ模式"), ("manual_cq", "手动CQ"), ("auto_lo", "自动搜索下限"), ("auto_hi", "自动搜索上限"),
     ("limit_hit", "撞限"), ("search_version", "搜索版本"),
+    ("record_id", "记录编号"), ("tag", "处理标签"),
 ]
 REC_ENCODE, REC_PREDICT = "压缩", "预测"          # record_type; records of older versions have none = 压缩
 MODE_DEFAULT, MODE_EXACT = "默认", "精确"         # predict_mode
