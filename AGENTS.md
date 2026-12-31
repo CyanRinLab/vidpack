@@ -71,7 +71,7 @@ vidpack.cmd     → menu.py ┘                   ├→ core/pipeline.py（Batc
 | `core/probe.py`、`classify.py`、`naming.py` | 读文件信息；判断 HDR / Log / 设备；拍摄时间和文件名 |
 | `core/metadata.py`、`exiftool.py` | 元数据复制和核对 |
 | `core/tag.py`、`exiftool_vidpack.config` | 成品里的处理标签；让 ExifTool 认识 `vidpack` 这个键 |
-| `core/manifest.py` | 输出文件夹里的续跑清单 `vidpack_manifest.json`：哪些已经压过 |
+| `core/manifest.py` | 续跑清单 `logs/manifests/<文件夹名>_<路径哈希>.json`，每个输出文件夹一份：哪些已经压过。换电脑时要一起带走，否则已压过的视频会重新压缩。旧版本放在输出文件夹里的 `vidpack_manifest.json` 由正式压缩迁移 |
 | `core/history.py` | `logs/` 里的处理记录（sqlite、csv）和素材统计 |
 | `core/identity.py` | 文件指纹和设置哈希：旧预测还能不能用 |
 | `core/config.py`、`tools.py`、`filters.py`、`events.py` | 读设置；找 FFmpeg / ExifTool；滤镜链；事件 |
@@ -121,6 +121,7 @@ vidpack.cmd     → menu.py ┘                   ├→ core/pipeline.py（Batc
 
 - 改了选样片或达标规则，把 `core/identity.py` 的 `SEARCH_VERSION` 加 1，否则会沿用旧规则的预测。
 - 新设置如果影响 CQ 的选择，加进 `AUTO_KEYS`；不影响的不要加。
+- 输出文件夹里只放视频，别的文件都写进 `logs/`。创建 `Manifest` 只读取；移动、改名文件只在 `prepare()` 里，正式压缩才调用。
 - 写输出文件一律走 `_claim` / `_publish` / `_remove_own` 这几个函数，不要自己写改名或删除。它们保证不覆盖、不误删。
 - VMAF 按帧序号对齐，不按时间戳；可变帧率素材靠这个才不会错位。
 - 界面、日志里的大小都是 1024 进制，写 MiB / GiB。
@@ -138,13 +139,14 @@ py -3 -m unittest discover tests
 
 Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PYTHONUTF8=1`。
 
-共 233 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
+共 247 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
 
 | 测试文件 | 覆盖什么 |
 |---|---|
 | `test_core.py` | 命名、选项表、清单、搜索和低分帧规则 |
 | `test_predict.py` | 预测、预测的沿用（用假编码，很快） |
 | `test_robust.py`、`test_faults.py` | 中途停止、磁盘满、文件损坏等故障 |
+| `test_manifest.py` | 续跑清单：位置、迁移、损坏、读不了、同一文件夹的不同写法 |
 | `test_safety.py` | 不碰原片、不覆盖文件 |
 | `test_verify.py` | 成品检查的规则 |
 | `test_material.py`、`test_chroma.py` | 手动指定素材类型；色度抽样 |
@@ -154,7 +156,7 @@ Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PY
 
 用真实素材实测时：输出到新文件夹；前后核对原片的大小和修改时间（或 SHA-256）；片段越短越好；读 FFmpeg 输出只看摘要和错误行。
 
-**不要让两个 vidpack 同时写同一个输出文件夹**：清单在各自的内存里，会互相覆盖，也会抢文件名。临时要并行，就给每个进程不同的输出文件夹和不重复的文件，最后再合并视频和清单。
+**不要让两个 vidpack 同时写同一个输出文件夹**：清单在各自的内存里，会互相覆盖，也会抢文件名。另一个 worktree 有自己的 `logs/`，看不到这里的清单，也不要用它压同一个输出文件夹。临时要并行，就给每个进程不同的输出文件夹和不重复的文件，最后再合并视频和清单。
 
 ## 已知的限制和待办
 
