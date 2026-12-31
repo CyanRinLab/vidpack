@@ -15,7 +15,7 @@ from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .. import __version__, verify
-from . import backends, compare, metadata, quality
+from . import backends, compare, metadata, quality, project_info
 from . import tag as tagging
 from .classify import Classification, classify
 from .config import default_paths, load_presets, load_settings, logs_dir
@@ -745,12 +745,44 @@ class BatchRunner:
                 manifest.save()
             except OSError as e:
                 rep.warning(f"完成记录没能写入 {manifest.path}，下次可能会重新压这些文件：{e}")
+        if not opt.test_seconds:
+            try:
+                self._project_info(manifest, out_dir, to_encode)
+            except Exception as e:              # the videos are finished: nothing here may spoil that
+                rep.warning(f"没能写入 {project_info.NAME}（不影响视频）：{e}")
         results = [it.result for it in items if it.result is not None]
         summary = BatchSummary(results, 0, out_dir, history_csv=self.history.csv_path, cancelled=cancelled,
                                input_dir=in_dir, totals=manifest.totals(out_dir), test_mode=bool(opt.test_seconds))
         self._log_summary(summary)
         rep.emit(BatchFinished(summary))
         return summary
+
+    def _project_info(self, manifest: Manifest, out_dir: Path, items: List[Item]):
+        """Summaries for the _info.json of the project folders this run has put something into."""
+        script = project_info.script_path(self.settings)
+        done = [it for it in items if it.result is not None and it.result.status != ST_CANCELLED]
+        if script is None or not done:
+            return
+        name, by_folder = project_info.NAME, {}
+        touched = {project_info.project_of(out_dir, it.out_rel): it for it in done}
+        if None in touched:
+            folder = (out_dir / touched.pop(None).out_rel).parent
+            self.rep.info(f"没写 {name}：{folder} 不是“日期_地点_事件”的文件夹")
+        for e in manifest.entries.values() if touched else ():
+            by_folder.setdefault(project_info.project_of(out_dir, e.get("output", "")), []).append(e)
+        args = [str(a) for a in self.v_template]
+        speed = next((f" {b}" for a, b in zip(args, args[1:]) if a == "-preset"), "")
+        version = tagging.version()
+        for folder in sorted(touched):
+            data = project_info.summary(by_folder.get(folder, []), out_dir, version,
+                                        backends._encoder_of(args) + speed)
+            if not data:
+                continue
+            why = project_info.write(script, folder, data)
+            if why:
+                self.rep.warning(f"没能写入 {folder / name}（不影响视频）：{why}")
+            else:
+                self.rep.info(f"压缩汇总已写入 {folder / name}")
 
     def _drop_partial(self, it: Item):
         """Delete the half-written file, only if this run made it."""
@@ -1283,9 +1315,15 @@ class BatchRunner:
                 res.notes.append("输出不比原文件小，保留原文件可能更好")
                 rep.warning("  输出不比原文件小，保留原文件可能更好。")
         if not opt.test_seconds:
-            manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, status, self.settings_key,
-                            {"encoder": res.encoder, "type": cls.type, "in_size": in_size,
-                             "out_size": out_size if status == DONE else 0})
+            more = {"encoder": res.encoder, "type": cls.type, "in_size": in_size,
+                    "out_size": out_size if status == DONE else 0}
+            if status == DONE and res.encoder != "直接复制":
+                more["q"] = res.quality
+                if check.get("full") and not check.get("steps_applied"):    # else measured before the last encode
+                    more["vmaf"] = round(check["full"]["mean"], 1)
+                if check.get("eye"):
+                    more["eye"] = True
+            manifest.record(it.rel, it.stat.st_size, it.stat.st_mtime_ns, it.out_rel, status, self.settings_key, more)
         self._record(it, res, search, check)
         rep.emit(FileFinished(idx, res))
         return res

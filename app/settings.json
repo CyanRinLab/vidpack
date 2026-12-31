@@ -109,6 +109,12 @@
     "av1_bpp": 0.04
   },
 
+  "project_info": {
+    "_comment": "After a compression into a project folder (YYMMDD_Place_Event, or one with an _info.json): write a summary into extra.vidpack of its _info.json, through the script of the folder-naming skill. Other folders are left alone. A failure is only a remark.",
+    "enabled": true,
+    "script": "~/.claude/skills/folder-naming/scripts/info.py"
+  },
+
   "logs": {
     "_comment": "Central history: vidpack_history.sqlite / .csv and vidpack_errors.log. Relative = project folder. Never committed.",
     "dir": "logs"

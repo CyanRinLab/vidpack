@@ -48,6 +48,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "type_rules": [],
     "audio": {"skip_codecs": ["apac"]},
     "metadata": {"exiftool_copy": True, "map_to_xmp": True, "ffmpeg_metadata_tags": "auto"},
+    "project_info": {"enabled": False, "script": ""},
     "logs": {"dir": "logs"},
     "skip_efficient": {"enabled": True, "hevc_bpp": 0.05, "av1_bpp": 0.04},
     "auto_cq": {"target_mean": 93.0, "target_p5": 90.0, "low_percentile": 5, "min_duration_seconds": 0,
