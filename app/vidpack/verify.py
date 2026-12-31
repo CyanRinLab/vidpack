@@ -220,8 +220,9 @@ def stream_plan(info: MediaInfo, drop: Sequence[str]) -> Tuple[List[str], List[D
 
 
 # ---------------------------------------------------------------------- the finished file
-def header_problems(src: MediaInfo, out: MediaInfo, audio: Sequence[Dict[str, Any]], subtitles: int) -> List[str]:
-    """Properties that must be the same, as far as the original states them."""
+def header_problems(src: MediaInfo, out: MediaInfo, audio: Sequence[Dict[str, Any]], subtitles: int,
+                    chroma: str = "420") -> List[str]:
+    """Properties that must be the same, as far as the original states them. chroma: what the encode used."""
     p: List[str] = []
     size = lambda i: (int(to_float(i.video.get("width"))), int(to_float(i.video.get("height"))))
     if size(src) != size(out):
@@ -230,6 +231,8 @@ def header_problems(src: MediaInfo, out: MediaInfo, audio: Sequence[Dict[str, An
         p.append(f"旋转标记不一致：源 {src.rotation:g}° / 输出 {out.rotation:g}°")
     if out.bit_depth != OUTPUT_BITS:
         p.append(f"位深是 {out.bit_depth}-bit，应为 {OUTPUT_BITS}-bit")
+    if out.chroma != chroma:
+        p.append(f"色度是 {':'.join(out.chroma)}，应为 {':'.join(chroma)}")
     for key, label in (("color_primaries", "色域"), ("color_transfer", "传递函数"),
                        ("color_space", "矩阵"), ("color_range", "范围")):
         a, b = src.color(key), out.color(key)

@@ -1,6 +1,6 @@
 """Pluggable video filter chain.
 
-Empty by default: the pixel-format conversion (to 10-bit 4:2:0) is done by the
+Empty by default: the pixel-format conversion (to 10-bit, 4:2:0 by default) is done by the
 -pix_fmt in presets.json. Steps added here run before that conversion, e.g. a
 batch .cube LUT later:  FilterChain([Lut3D("look.cube")])
 """

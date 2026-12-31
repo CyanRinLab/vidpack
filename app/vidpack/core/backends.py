@@ -170,6 +170,50 @@ def apply_aq(tools: Tools, args: List[str]) -> Tuple[List[str], str]:
     return res
 
 
+# ---------------------------------------------------------------------- chroma subsampling
+# 10-bit input formats. An encoder that is not listed for a chroma cannot do it. SVT-AV1 must be refused
+# here: asked for 4:2:2 it makes a 4:2:0 file and reports success.
+PIX_FMTS = {
+    "hevc_nvenc": {"420": "p010le", "422": "p210le", "444": "yuv444p16le"},
+    "av1_nvenc": {"420": "p010le"},
+    "libx265": {"420": "yuv420p10le", "422": "yuv422p10le", "444": "yuv444p10le"},
+    "libsvtav1": {"420": "yuv420p10le"},
+}
+CHROMAS = ("420", "422", "444")           # from less to more colour detail
+_chroma_cache: Dict[Tuple[str, str, str], Optional[str]] = {}
+
+
+def used_chroma(wanted: str, source: str) -> str:
+    """The chosen chroma, but never more than the original has (anything unusual counts as 4:2:0)."""
+    have = source if source in CHROMAS else "420"
+    return min(wanted, have, key=CHROMAS.index)
+
+
+def chroma_args(args: List[str], chroma: str) -> List[str]:
+    """Encoder args for this chroma. 4:2:0 is what the presets say: unchanged."""
+    if chroma == "420":
+        return args
+    out = list(args)
+    out[out.index("-pix_fmt") + 1] = PIX_FMTS[_encoder_of(args)][chroma]
+    return out
+
+
+def chroma_problem(tools: Tools, args: List[str], chroma: str) -> Optional[str]:
+    """Why these encoder args cannot make this chroma on this computer, or None. Tried once."""
+    if chroma == "420":
+        return None
+    enc = _encoder_of(args)
+    name = ":".join(chroma)
+    if chroma not in PIX_FMTS.get(enc, {}) or "-pix_fmt" not in args:
+        return f"{enc} 只支持 4:2:0，不能输出 {name}。请把色度抽样改回 4:2:0，或改用 HEVC"
+    key = (tools.ffmpeg, enc, chroma)
+    if key not in _chroma_cache:
+        probe = [str(a).format(q=30, gop=60) for a in args]
+        err = test_encode(tools, enc, _strip_codec(probe) + ["-pix_fmt", PIX_FMTS[enc][chroma]])
+        _chroma_cache[key] = f"{enc} 在这台电脑上不能输出 {name}（{err}）。请把色度抽样改回 4:2:0，或改用 CPU" if err else None
+    return _chroma_cache[key]
+
+
 def _strip_codec(args: List[str]) -> List[str]:
     """Drop '-c:v X' (test_encode adds it) and the 4:2:0 pix_fmt (test_encode sets p010le)."""
     out, skip = [], 0

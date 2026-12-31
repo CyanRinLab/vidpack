@@ -50,6 +50,7 @@ COLUMNS: List[Tuple[str, str]] = [
     ("record_type", "记录类型"), ("predict_mode", "预测方式"), ("est_bytes", "估算输出大小(字节)"),
     ("fingerprint", "文件指纹"), ("settings_hash", "设置哈希"),
     ("type_source", "类型来源"), ("auto_type", "自动识别类型"),
+    ("out_chroma", "输出色度"),
 ]
 REC_ENCODE, REC_PREDICT = "压缩", "预测"          # record_type; records of older versions have none = 压缩
 MODE_DEFAULT, MODE_EXACT = "默认", "精确"         # predict_mode

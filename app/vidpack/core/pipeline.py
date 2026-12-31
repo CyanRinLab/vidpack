@@ -44,6 +44,7 @@ class JobOptions:
     output_dir: Optional[Path] = None     # None = input/ -> output/, a given folder -> <name>_vidpack beside it
     mode: str = "gpu"                    # gpu | cpu
     codec: str = "hevc"                  # hevc | av1
+    chroma: str = "420"                  # 420 | 422 | 444; a file never gets more than its original has
     quality_offset: int = 0
     test_seconds: int = 0
     larger: Optional[str] = None          # output not smaller: copy (the source) | keep | discard; None = settings
@@ -93,6 +94,7 @@ class Item:
     result: Optional[FileResult] = None  # set when the item is already decided (skip / probe error)
     quality: int = 0                     # preset quality + 4:2:2 bonus + offset
     bonus: int = 0
+    out_chroma: str = "420"              # what the output will have
     encoder_label: str = ""              # e.g. "NVENC HEVC CQ 29"
     q_plan: str = "preset"               # preset | auto | short | hdr
     window: Optional[Tuple[int, int]] = None   # auto: search this span first (history median +-2)
@@ -271,6 +273,8 @@ class BatchRunner:
         self.efficient_mode = options.efficient or ("copy" if eff_cfg.get("enabled", True) else "encode")
         if self.efficient_mode not in EFFICIENT_CHOICES:
             raise ValueError(f"源已高效时的处理只能是 {' / '.join(EFFICIENT_CHOICES)}，现在是 {self.efficient_mode}")
+        if options.chroma not in backends.CHROMAS:
+            raise ValueError(f"色度抽样只能是 {' / '.join(backends.CHROMAS)}，现在是 {options.chroma}")
         self._proc: Optional[subprocess.Popen] = None
         self._partial: Optional[Path] = None    # the .partial file made by this run, nobody else's
         self._own: Dict[Path, Tuple] = {}       # finished files of this run, to recognise them
@@ -349,6 +353,7 @@ class BatchRunner:
             if warn:
                 rep.warning("AQ：" + warn)
         self.aq_applied = self.v_template != list(self.preset["args"])
+        self._need_chroma(opt.chroma)
         ac = self.settings.get("auto_cq", {})
         lo, hi = opt.auto_range or (base - int(ac.get("range_below", 5)), base + int(ac.get("range_above", 7)))
         self.auto_cfg = {
@@ -372,12 +377,23 @@ class BatchRunner:
         }
         c = self.auto_cfg
         self.settings_key = (f"{self.preset_key} q{base}{opt.quality_offset:+d}" + (" aq" if self.aq_applied else "")
+                             + (f" {opt.chroma}" if opt.chroma != "420" else "")
                              + (f" auto{c['target_mean']:g}/{c['target_p5']:g}@{c['lo']}-{c['hi']}"
                                 if self.auto_on else ""))
         m = re.search(r"(\S+)\s*\{q\}", self.preset["label"])
         self.q_word = m.group(1) if m else "Q"                 # "CQ" or "CRF"
         self.enc_name = self.preset["label"].replace("{q}", "").replace(self.q_word, "").strip() \
             + (" +AQ" if self.aq_applied else "")
+
+    def _need_chroma(self, chroma: str):
+        """Stop before anything is encoded when the encoder cannot make this chroma."""
+        why = backends.chroma_problem(self.tools, self.v_template, chroma)
+        if why:
+            raise ValueError(f"色度抽样：{why}")
+
+    def template(self, it: Item) -> List[str]:
+        """The encoder arguments for this file ({q} and {gop} still to be filled in)."""
+        return backends.chroma_args(self.v_template, it.out_chroma)
 
     def _label(self, q: int) -> str:
         return f"{self.enc_name} {self.q_word} {q}"
@@ -423,7 +439,7 @@ class BatchRunner:
         if it.fingerprint is None:
             it.fingerprint = fingerprint(it.src, it.stat.st_size, it.stat.st_mtime_ns)
         if not it.settings_hash:
-            it.settings_hash = settings_hash(self.preset_key, self.v_template, self.presets.get("gop_seconds", 2),
+            it.settings_hash = settings_hash(self.preset_key, self.template(it), self.presets.get("gop_seconds", 2),
                                              self.filters.build(it.info, it.cls), self.auto_cfg)
 
     def _find_prediction(self, it: Item, mode: Optional[str] = None) -> Optional[Prediction]:
@@ -479,7 +495,7 @@ class BatchRunner:
         if it.q_plan == "auto":
             first = f"，从 {sum(it.window) // 2} 开始" if it.window else ""
             return f"自动（{w} {c['lo']}～{c['hi']}{first}）" + ("，整片校验" if c["full_check"] else "")
-        extra = []
+        extra = [f"保留 {':'.join(it.out_chroma)}"] if it.out_chroma != "420" else []
         if it.bonus:
             extra.append(f"{it.cls.chroma} {it.bonus:+d}")
         if self.opt.quality_offset:
@@ -492,8 +508,9 @@ class BatchRunner:
             extra.append(f"{it.efficient}，正式运行会直接复制")
         return f"{w} {it.quality}" + (f"（{'，'.join(extra)}）" if extra else "")
 
-    def _quality(self, cls: Classification) -> Tuple[int, int]:
-        bonus = self.preset.get("bonus_422", 0) if cls.chroma in ("422", "444") else 0
+    def _quality(self, cls: Classification, out_chroma: str) -> Tuple[int, int]:
+        """The bonus makes up for the colour detail lost on the way to 4:2:0."""
+        bonus = self.preset.get("bonus_422", 0) if cls.chroma in ("422", "444") and out_chroma == "420" else 0
         return self.preset["quality"] + bonus + self.opt.quality_offset, bonus
 
     def _make_plan(self, in_dir: Path, out_dir: Path) -> Plan:
@@ -534,7 +551,8 @@ class BatchRunner:
                 it.info = probe_file(it.src, self.tools.ffprobe, self.et)
                 it.cls = classify(it.info, self.settings, it.rel, opt.force_type)
                 it.when = capture_time(it.info, it.cls.device_code, self.settings)
-                it.quality, it.bonus = self._quality(it.cls)
+                it.out_chroma = backends.used_chroma(opt.chroma, it.cls.chroma)
+                it.quality, it.bonus = self._quality(it.cls, it.out_chroma)
                 self._plan_quality(it)
                 if it.odd and opt.test_seconds:
                     it.result = FileResult(it.src, it.rel, in_size=it.stat.st_size, status=ST_SKIPPED,
@@ -543,6 +561,8 @@ class BatchRunner:
                 it.result = FileResult(it.src, it.rel, in_size=it.stat.st_size, status=ST_FAILED,
                                        notes=[f"无法读取：{e}"])
                 rep.error(f"{it.rel}: 无法读取（{e}）")
+        for c in sorted({it.out_chroma for it in todo if it.result is None and it.q_plan != "copy"}):
+            self._need_chroma(c)
         if manifest is not None:
             self._assign_names([it for it in todo if it.result is None], manifest, out_dir)
         return Plan(in_dir, out_dir, backend.label, self.preset_key, len(files), items, manifest)
@@ -849,8 +869,9 @@ class BatchRunner:
             changes.append(f"按清单丢弃：{'、'.join(dropped)}")
         if info.bit_depth > verify.OUTPUT_BITS:
             changes.append(f"位深 {info.bit_depth}-bit → {verify.OUTPUT_BITS}-bit")
-        if cls.chroma in ("422", "444"):
-            changes.append(f"色度 {':'.join(cls.chroma)} → 4:2:0")
+        chroma = ":".join(it.out_chroma)
+        if cls.chroma in ("422", "444") and cls.chroma != it.out_chroma:
+            changes.append(f"色度 {':'.join(cls.chroma)} → {chroma}")
         for n in changes:
             rep.info(f"  {n}")
         res.notes += changes
@@ -863,7 +884,11 @@ class BatchRunner:
                 return self._check_failed(it, idx, manifest, res, [why], None, None, None)
             rep.warning(f"  {why}；正式运行会判失败")
             res.notes.append(f"{why}；正式运行会判失败")
-        if cls.chroma in ("422", "444"):
+        if opt.chroma != it.out_chroma:
+            rep.info(f"  选了 {':'.join(opt.chroma)}，但原片是 {':'.join(cls.chroma)}，按 {chroma} 压")
+        elif it.out_chroma != "420":
+            rep.info(f"  输出 {chroma} 10-bit，不用 4:2:2 加成")
+        if cls.chroma in ("422", "444") and it.out_chroma == "420":
             rep.info(f"  {cls.chroma} 素材 → 4:2:0 10-bit" + (f"，质量加成 {bonus:+d}" if it.q_plan != "auto" else
                                                              "（自动寻找时不用 4:2:2 加成）"))
         if info.is_vfr:
@@ -932,7 +957,7 @@ class BatchRunner:
 
         def make_cmd(qq: int, reuse_: Optional[Path]) -> List[str]:
             """The whole encode command at quality qq (also used for a step-down re-encode)."""
-            v_args = [str(a).format(q=qq, gop=gop) for a in self.v_template]
+            v_args = [str(a).format(q=qq, gop=gop) for a in self.template(it)]
             cmd = [self.tools.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-nostats",
                    "-progress", "pipe:1", "-y"]
             if reuse_ is not None:
@@ -1275,7 +1300,7 @@ class BatchRunner:
         (whole-file check rule)."""
         c, fps, vidx = self.auto_cfg, it.info.fps or 30.0, it.info.video["index"]
         t0, frames, size, results = monotonic(), [], 0, []
-        v_args = [str(a).format(q=q, gop=gop) for a in self.v_template]
+        v_args = [str(a).format(q=q, gop=gop) for a in self.template(it)]
         for i, g in enumerate(segs):
             if self.cancel.cancelled:
                 raise Cancelled()
@@ -1529,7 +1554,7 @@ class BatchRunner:
             iso_band=iso_band(it.iso), width=w, height=h, res_class=res_class(w, h), fps=round(info.fps, 3),
             duration_s=round(info.duration, 3), hdr_type=cls.type, type_source="手动" if cls.manual else "自动",
             auto_type=cls.auto_type, src_codec=v.get("codec_name"),
-            bit_depth=cls.bit_depth, chroma=cls.chroma, src_kbps=info.bit_rate // 1000 if info.bit_rate else None,
+            bit_depth=cls.bit_depth, chroma=cls.chroma, out_chroma=None if it.q_plan == "copy" else it.out_chroma, src_kbps=info.bit_rate // 1000 if info.bit_rate else None,
             src_bytes=it.stat.st_size, src_bpp=round(it.bpp, 4) if it.bpp is not None else None,
             encoder="copy" if it.q_plan == "copy" else backends._encoder_of(self.v_template), preset=self.preset_key,
             base_q=self.preset["quality"], offset=opt.quality_offset, final_q=res.quality, q_source=src,
@@ -1645,7 +1670,7 @@ class BatchRunner:
                 rep.info(f"  {note}")
                 res.notes.append(note)
         audio = [s for s, _, _, action in self._audio_plan(info) if action in ("copy", "encode")]
-        problems = verify.header_problems(info, out_info, audio, n_subs)
+        problems = verify.header_problems(info, out_info, audio, n_subs, it.out_chroma)
         secs = 0.0
         if strict:
             secs, more = verify.check_output(self.tools.ffmpeg, info, it.decoded, out_info, self.cancel)

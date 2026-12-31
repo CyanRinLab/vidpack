@@ -111,6 +111,7 @@ vidpack.cmd     → menu.py ┘                   ├→ core/pipeline.py（Batc
 | 新相机的 3 位代码 | `settings.json` 的 `devices` |
 | 文件名格式 | `settings.json` 的 `naming`；拍摄时间的来源在 `core/naming.py` 的 `capture_time` |
 | 音轨复制还是转码 | `presets.json` 的 `audio`；`pipeline.py` 的 `_audio_plan` |
+| 色度抽样，哪个编码器支持什么 | `core/backends.py` 的 `PIX_FMTS`、`used_chroma` |
 | 滤镜、LUT | `core/filters.py` |
 
 改动时别忘了：
@@ -133,7 +134,7 @@ py -3 -m unittest discover tests
 
 Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PYTHONUTF8=1`。
 
-共 171 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
+共 186 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
 
 | 测试文件 | 覆盖什么 |
 |---|---|
@@ -142,7 +143,7 @@ Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PY
 | `test_robust.py`、`test_faults.py` | 中途停止、磁盘满、文件损坏等故障 |
 | `test_safety.py` | 不碰原片、不覆盖文件 |
 | `test_verify.py` | 成品检查的规则 |
-| `test_material.py` | 手动指定素材类型 |
+| `test_material.py`、`test_chroma.py` | 手动指定素材类型；色度抽样 |
 | `test_ffmpeg.py`、`test_fixtures.py` | 真实 FFmpeg + 临时生成的各种怪片段 |
 
 用真实素材实测时：输出到新文件夹；前后核对原片的大小和修改时间（或 SHA-256）；片段越短越好；读 FFmpeg 输出只看摘要和错误行。
@@ -158,6 +159,6 @@ Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PY
 | “最复杂”样片按码率选，对恒定码率素材几乎是随机的 | 为了速度没有改，靠整片校验兜底 |
 | 为了一小段难画面，整个视频可能用很低的 CQ，体积大增而没有提醒 | 讨论过，没有定规则 |
 | 压完比原片大时才换成原片，前面的时间白花 | 实际遇到过，没有讨论过改法 |
-| 一律输出 4:2:0，4:2:2 原片的色度细节会减少，VMAF 看不出来 | 讨论过“原片是 4:2:2 就保留”，没有要求做 |
+| 默认输出 4:2:0，4:2:2 原片的色度细节会减少，VMAF 看不出来 | 可以用“色度抽样”保留 |
 | H.264 / HEVC 的部分损坏在解码时不报错，查不出来 | 格式本身的限制 |
 | 没有时区的拍摄时间按这台电脑的时区换算，在别的时区拍的会差几小时 | 没有改 |

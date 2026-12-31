@@ -88,6 +88,16 @@ OPTIONS: List[Dict[str, Any]] = [
      "cli_help": "素材类型：auto = 自动识别（默认），LOG / SDR 等 = 手动指定所有文件（只改文件名、统计和记录）",
      "job": "force_type"},
 
+    {"key": "chroma", "group": "encode", "label": "色度抽样", "type": "choice", "default": "420",
+     "choices": [{"value": "420", "label": "4:2:0", "help": "体积最小，所有播放器都支持"},
+                 {"value": "422", "label": "4:2:2", "help": "保留 4:2:2 原片的颜色细节，体积更大"},
+                 {"value": "444", "label": "4:4:4", "help": "保留 4:4:4 原片的颜色细节，体积更大"}],
+     "help": "原片没有那么多色度时，按原片的来。AV1 只支持 4:2:0，显卡不支持时开始前就会报错。"
+             "4:2:2 / 4:4:4 很多手机和电视不能播放。",
+     "cli": {"flag": "--chroma"},
+     "cli_help": "色度抽样：420（默认）/ 422 / 444；高于原片时按原片的，编码器不支持就报错",
+     "job": "chroma"},
+
     # ---------------------------------------------------------------- 质量
     {"key": "quality_offset", "group": "quality", "label": "质量", "type": "qoffset", "default": 0,
      "min": -3, "max": 3,
@@ -451,7 +461,7 @@ def context(state: Dict[str, Any], presets: Dict[str, Any], dirs: Tuple[Any, Any
     ctx: Dict[str, Any] = {
         "q_word": "CQ" if state["mode"] == "gpu" else "CRF",
         "base": base, "offset": off, "actual": base + off, "bonus": bonus,
-        "q422": f"（4:2:2 素材 {base + off + bonus}）" if bonus else "",
+        "q422": f"（4:2:2 素材 {base + off + bonus}）" if bonus and state.get("chroma", "420") == "420" else "",
         "lo": lo, "hi": hi,
         "target_mean": state.get("target_mean", 0), "target_p5": state.get("target_p5", 0),
         "auto_min": auto_min,

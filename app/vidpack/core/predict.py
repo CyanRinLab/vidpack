@@ -295,7 +295,7 @@ class PredictRunner(BatchRunner):
             cmd = [self.tools.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-nostats",
                    "-progress", "pipe:1", "-y", "-noautorotate", "-i", str(it.src),
                    "-map", f"0:{it.info.video['index']}", *(["-vf", vf] if vf else []),
-                   *[str(a).format(q=q0, gop=check["gop"]) for a in self.v_template], *check["color_args"],
+                   *[str(a).format(q=q0, gop=check["gop"]) for a in self.template(it)], *check["color_args"],
                    "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-f", "mp4", str(tmp)]
             self.rep.info(f"  精确预测：用 {self.q_word} {q0} 完整编码一次（临时文件，之后删除）")
             code, err = self._run_ffmpeg(cmd, it.info.duration, idx)
