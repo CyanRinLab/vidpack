@@ -361,9 +361,9 @@ class TestMenu(Batch):
         self.assertFalse(self.out.exists())
 
     def test_changes_are_saved_and_reset(self):
-        m = self.drive("custom", "group:auto", "auto_cq", True, menu.BACK, "group:advanced", "larger", "keep", menu.BACK,
+        m = self.drive("custom", "group:auto", "cq_mode", "auto", menu.BACK, "group:advanced", "larger", "keep", menu.BACK,
                        menu.BACK, menu.BACK)
-        self.assertEqual((m.state["auto_cq"], m.state["larger"]), (True, "keep"))
+        self.assertEqual((m.state["cq_mode"], m.state["larger"]), ("auto", "keep"))
         self.assertEqual(self.saved[-1]["menu"]["larger"], "keep")
         m = self.drive("custom", "group:advanced", "larger", "keep", menu.BACK, "reset", "yes", menu.BACK, menu.BACK)
         self.assertEqual(m.state["larger"], "copy")
@@ -388,12 +388,12 @@ class TestShells(unittest.TestCase):
         self.assertIn("error", api.set_option("input", __file__))
         self.assertIn("error", api.set_option("codec", "av1"))
         self.assertIn("error", api.set_option("larger", "sideways"))
-        self.assertIn("error", api.set_custom("auto_range_rel", [1, 9999]))
+        self.assertIn("error", api.set_custom("auto_lo_rel", [9999]))
         self.assertEqual(saved, [])
         self.assertNotIn("error", api.set_option("larger", "keep"))
-        self.assertNotIn("error", api.set_custom("auto_range_rel", [33, 27]))
+        self.assertNotIn("error", api.set_custom("auto_lo_rel", [27]))
         base = presets["presets"]["hevc-gpu"]["quality"]
-        self.assertEqual(saved[-1]["menu"]["auto_range_rel"], [27 - base, 33 - base])
+        self.assertEqual(saved[-1]["menu"]["auto_lo_rel"], 27 - base)
         self.assertEqual(saved[-1]["menu"]["larger"], "keep")
         with mock.patch.object(api, "_running", return_value=True):
             for r in (api.set_option("larger", "copy"), api.reset(), api.prepare("quick")):

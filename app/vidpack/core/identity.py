@@ -11,12 +11,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 EDGE_BYTES = 1 << 20          # hashed at each end of the file
-SEARCH_VERSION = 2            # raise when the search itself changes (sample choice, pass rule ...)
+SEARCH_VERSION = 3            # raise when the search itself changes (sample choice, pass rule ...)
 
 # Keys of BatchRunner.auto_cfg that decide which CQ comes out. Not in the hash on purpose:
 #   min_seconds   decides whether a file is searched at all, before any prediction is looked up
 #   eye_below     only marks files for a look
-AUTO_KEYS = ("lo", "hi", "target_mean", "target_p5", "pct", "seg", "scale", "model",
+AUTO_KEYS = ("cq_mode", "manual_cq", "lo", "hi", "target_mean", "target_p5", "pct", "seg", "scale", "model",
              "full_check", "full_min", "low_vmaf", "low_share", "low_window", "max_down")
 
 

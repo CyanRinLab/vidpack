@@ -227,6 +227,7 @@ class SearchResult:
     limit_q: Optional[int] = None       # the q at which `limit` was measured
     target_mean: float = 0.0
     target_low: float = 0.0
+    exact: bool = True         # False: the trials ran out before the next q up was measured
 
     @property
     def best_trial(self) -> Optional[Trial]:
@@ -239,15 +240,28 @@ class SearchResult:
 
 
 SLOPE = 0.4              # typical loss of margin (VMAF points) per q step; only used to guess where to try next
-GUESSES = 2              # after this many guesses the rest is plain halving
+SURE = 0.5               # margin per step above which a q is tried although failing would use up the trials
 
 
-def _next_q(trials: Dict[int, Trial], good: int, bad: int, target_mean: float, target_low: float) -> int:
+def max_trials(lo: int, hi: int) -> int:
+    """As many trials as halving needs to find the answer in lo..hi (which may be "none passes")."""
+    return math.ceil(math.log2(abs(hi - lo) + 2))
+
+
+def start_q(lo: int, hi: int, window: Optional[Tuple[int, int]] = None) -> int:
+    """The first q to try: the middle of the range, or of `window` as far as the rest can still be
+    settled within max_trials whatever comes out."""
+    reach = 2 ** (max_trials(lo, hi) - 1)
+    q = sum(window) // 2 if window else (lo + hi) // 2
+    return max(lo, hi + 1 - reach, min(hi, lo - 1 + reach, q))
+
+
+def _next_q(trials: Dict[int, Trial], good: int, bad: int, target_mean: float, target_low: float, left: int) -> int:
     """The q to try next, strictly between good (passes) and bad (fails): the highest one expected to
-    pass, from how far the measured neighbours are from the target. Halving when that says nothing."""
+    pass, from how far the measured neighbours are from the target. Halving when that says nothing.
+    left: trials that may still be made, this one included. The guess is held to where the remaining ones
+    are sure to settle the rest, except far above the target (then it is worth going up at once)."""
     middle = (good + bad) // 2
-    if len(trials) > GUESSES:
-        return middle
     above = trials[good].margin(target_mean, target_low) if good in trials else None
     below = trials[bad].margin(target_mean, target_low) if bad in trials else None
     if below is not None and below >= 0:       # failed for its low-frame spots: the margin says nothing
@@ -258,7 +272,14 @@ def _next_q(trials: Dict[int, Trial], good: int, bad: int, target_mean: float, t
         guess = good + above / SLOPE
     else:
         guess = bad + below / SLOPE
-    return max(good + 1, min(bad - 1, math.floor(guess + 1e-9)))
+    q = max(good + 1, min(bad - 1, math.floor(guess + 1e-9)))
+    reach = 2 ** (left - 1)
+    lowest, highest = bad - reach, good + reach
+    if lowest > highest:                       # an upward jump failed: not all can be settled any more,
+        return q                               # but now there is a measurement on both sides to go by
+    if q > highest and above is not None and above >= SURE * (q - good):
+        return q
+    return max(lowest, min(highest, q))
 
 
 def bisect_search(measure: Callable[[int], Trial], lo: int, hi: int,
@@ -269,20 +290,20 @@ def bisect_search(measure: Callable[[int], Trial], lo: int, hi: int,
     neighbours are measured: q passed and q+1 failed (or q is the top of the range, or the bottom of
     the range failed). The first q is the middle of the range; the next ones are picked from how far
     the last results are from the target (_next_q). A guess only decides what is tried next: the
-    answer always rests on real encodes + VMAF. Assumes quality falls as q rises. 24-36 usually takes
-    2-3 trials, never more than 6.
+    answer always rests on real encodes + VMAF. Assumes quality falls as q rises.
 
-    window: start in the middle of this span instead (the history median +-2).
+    Never more than max_trials(lo, hi): 4 for 24-36, 5 for 20-42. When a jump far up fails against all
+    expectation they can run out; then the answer is the highest q that passed (exact = False).
+
+    window: start in the middle of this span instead (the history median +-2, see start_q).
     """
     lo, hi = min(lo, hi), max(lo, hi)
     trials: Dict[int, Trial] = {}
     order: List[Trial] = []
     good, bad = lo - 1, hi + 1                 # range bounds, never measured
-    while bad - good > 1:
-        if trials:
-            q = _next_q(trials, good, bad, target_mean, target_low)
-        else:
-            q = max(lo, min(hi, sum(window) // 2)) if window else (good + bad) // 2
+    most = max_trials(lo, hi)
+    while bad - good > 1 and len(order) < most:
+        q = _next_q(trials, good, bad, target_mean, target_low, most - len(order)) if trials else start_q(lo, hi, window)
         t = measure(q)
         t.q = q
         trials[q] = t
@@ -291,10 +312,10 @@ def bisect_search(measure: Callable[[int], Trial], lo: int, hi: int,
             good = q
         else:
             bad = q
-    tt = dict(target_mean=target_mean, target_low=target_low)
+    tt = dict(target_mean=target_mean, target_low=target_low, exact=bad - good <= 1)
     if good >= lo:
-        if good < hi:
-            return SearchResult(good, True, order, trials[good + 1].limiting(target_mean, target_low), good + 1, **tt)
+        if bad in trials:
+            return SearchResult(good, True, order, trials[bad].limiting(target_mean, target_low), bad, **tt)
         return SearchResult(good, True, order, None, None, **tt)
     return SearchResult(lo, False, order, trials[lo].limiting(target_mean, target_low), lo, **tt)
 

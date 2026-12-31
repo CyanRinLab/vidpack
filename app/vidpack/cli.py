@@ -62,6 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="vidpack",
         description="批量压缩视频用于长期归档（HEVC/AV1 10-bit，保留 HDR 和元数据，原文件不动）。")
     options.add_arguments(ap)        # every user-facing option, from vidpack/options.py
+    ap.add_argument("--auto-range", metavar="LO-HI", help="同时写 --auto-lo 和 --auto-hi，例如 24-36")
     ap.add_argument("--dry-run", action="store_true", help="只显示文件名计划，不压缩")
     ap.add_argument("--check", action="store_true", help="显示找到的工具和 GPU 编码器是否可用，然后退出")
     ap.add_argument("--settings", type=Path,
@@ -75,10 +76,10 @@ def build_parser() -> argparse.ArgumentParser:
 def options_from_args(args: argparse.Namespace) -> JobOptions:
     """Command-line arguments -> engine options. The menu and the GUI go through here too."""
     try:
-        kw = options.job_kwargs(args)
+        return JobOptions(**options.job_kwargs(args), auto_range=options.parse_range(args.auto_range),
+                          dry_run=args.dry_run)
     except ValueError as e:
         raise SystemExit(str(e))
-    return JobOptions(**kw, dry_run=args.dry_run)
 
 
 def parse_range(text):

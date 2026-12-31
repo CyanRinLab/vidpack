@@ -214,6 +214,15 @@ def chroma_problem(tools: Tools, args: List[str], chroma: str) -> Optional[str]:
     return _chroma_cache[key]
 
 
+# ---------------------------------------------------------------------- legal CQ / CRF values
+# 0 is left out where it does not mean "best": NVENC takes it as automatic, SVT-AV1 as its default.
+LEGAL_Q = {"hevc_nvenc": (1, 51), "av1_nvenc": (1, 63), "libx265": (0, 51), "libsvtav1": (1, 63)}
+
+
+def legal_q(args: List[str]) -> Tuple[int, int]:
+    return LEGAL_Q.get(_encoder_of(args), (1, 51))
+
+
 def _strip_codec(args: List[str]) -> List[str]:
     """Drop '-c:v X' (test_encode adds it) and the 4:2:0 pix_fmt (test_encode sets p010le)."""
     out, skip = [], 0

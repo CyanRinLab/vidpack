@@ -51,11 +51,15 @@ COLUMNS: List[Tuple[str, str]] = [
     ("fingerprint", "文件指纹"), ("settings_hash", "设置哈希"),
     ("type_source", "类型来源"), ("auto_type", "自动识别类型"),
     ("out_chroma", "输出色度"),
+    ("cq_mode", "CQ模式"), ("manual_cq", "手动CQ"), ("auto_lo", "自动搜索下限"), ("auto_hi", "自动搜索上限"),
+    ("limit_hit", "撞限"), ("search_version", "搜索版本"),
 ]
 REC_ENCODE, REC_PREDICT = "压缩", "预测"          # record_type; records of older versions have none = 压缩
 MODE_DEFAULT, MODE_EXACT = "默认", "精确"         # predict_mode
+TOP, BOTTOM = "上限", "下限"                      # limit_hit
 SEARCHED = ("auto", "predicted")                  # q_source: a CQ that a successful search found
-INT_COLS = {"est_bytes", "check_q_before", "check_steps", "iso", "bit_depth", "width", "height", "src_kbps", "src_bytes", "base_q", "offset", "final_q", "trial_count",
+INT_COLS = {"manual_cq", "auto_lo", "auto_hi", "search_version",
+            "est_bytes", "check_q_before", "check_steps", "iso", "bit_depth", "width", "height", "src_kbps", "src_bytes", "base_q", "offset", "final_q", "trial_count",
             "out_bytes", "aq", "auto_cq", "test_seconds"}
 REAL_COLS = {"src_bpp", "fps", "duration_s", "target_mean", "target_p5", "best_trial_mean", "best_trial_low",
              "ratio", "seconds", "search_seconds", "full_mean", "full_p5", "full_seconds"}
@@ -128,6 +132,8 @@ class ClassStats:
     mean_q: Optional[float]
     std_q: Optional[float]
     mean_ratio: Optional[float]
+    top_hits: int = 0      # searched records that ended on the upper / lower limit of their range:
+    bottom_hits: int = 0   # the best CQ may lie beyond it
 
 
 class History:
@@ -251,12 +257,13 @@ class History:
     @staticmethod
     def _stats(key: Tuple, rs: List[Dict[str, Any]]) -> "ClassStats":
         qs = [r["final_q"] for r in rs if r.get("q_source") in SEARCHED]
+        hits = [_limit_hit(r) for r in rs]
         ratios = [r["ratio"] for r in rs if r.get("ratio") and r.get("q_source") != "copy"]
         mean = sum(qs) / len(qs) if qs else None
         std = math.sqrt(sum((q - mean) ** 2 for q in qs) / len(qs)) if qs else None
         ck, preset, aq = key
         return ClassStats(ck, preset, aq, len(rs), len(qs), mean, std,
-                          sum(ratios) / len(ratios) if ratios else None)
+                          sum(ratios) / len(ratios) if ratios else None, hits.count(TOP), hits.count(BOTTOM))
 
     def class_stats(self) -> List["ClassStats"]:
         """Fine cells: per (class, preset, AQ). Test runs and failures are left out."""
@@ -296,6 +303,14 @@ class History:
             if s.class_key == ck and s.preset == preset and s.searched >= MIN_CLASS_SAMPLES:
                 return s
         return None
+
+
+def _limit_hit(r: Dict[str, Any]) -> Optional[str]:
+    """Older versions had no column for it, but wrote the upper limit in words."""
+    if r.get("limit_hit") or r.get("search_version"):
+        return r.get("limit_hit")
+    top = "已到范围上限" in (r.get("limit_segment") or "") and not r.get("check_steps")
+    return TOP if top and r.get("q_source") in SEARCHED else None
 
 
 def _trial_text(t: Dict[str, Any]) -> str:

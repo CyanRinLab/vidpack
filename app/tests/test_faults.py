@@ -204,14 +204,14 @@ class TestStalePrediction(test_safety.Originals, test_robust.Batch):
         self.run_it()
         self.protect()
         r = self.compress(auto_cq=True, output_dir=self.root / "o1").results[0]
-        self.assertEqual((r.q_note.startswith("使用预测结果"), len(self.encodes) > 5), (True, False))
+        self.assertEqual((r.q_note.startswith("使用预测结果"), len(self.encodes) > 6), (True, False))
         os.chmod(src, 0o600)
         src.write_bytes(b"Original" + src.read_bytes()[8:])
         os.utime(src, ns=(t, t))
         self.protect()
         r = self.compress(auto_cq=True, output_dir=self.root / "o2").results[0]
         self.assertTrue(r.q_note.startswith("自动"), r.q_note)
-        self.assertGreater(len(self.encodes), 5)
+        self.assertGreater(len(self.encodes), 6)                # more than one step down (5 samples + 校验点)
         self.assert_untouched()
 
 

@@ -147,7 +147,7 @@ class Api:
         return self._view()
 
     def set_custom(self, key: str, numbers: list) -> Dict[str, Any]:
-        """A custom number (in the option's display unit) or a custom absolute range."""
+        """A custom number (in the option's display unit; a qrel option takes the absolute CQ / CRF)."""
         opt = options.BY_KEY.get(key)
         c = (opt or {}).get("custom")
         if not c:
@@ -158,11 +158,12 @@ class Api:
             return {"error": "请输入数字"}
         if not all(c["min"] <= x <= c["max"] for x in vals):
             return {"error": f"数字要在 {c['min']:g}～{c['max']:g} 之间"}
-        if opt["type"] == "qrange":
-            if len(vals) != 2:
-                return {"error": "请输入下限和上限"}
-            base = self._s.context(self._state)["base"]
-            return self.set_option(key, sorted(int(round(x)) - base for x in vals))
+        if not vals:
+            return {"error": "请输入数字"}
+        if (opt["type"] == "qrel" or opt.get("int")) and vals[0] != int(vals[0]):
+            return {"error": "请输入整数"}
+        if opt["type"] == "qrel":
+            return self.set_option(key, int(vals[0]) - self._s.context(self._state)["base"])
         return self.set_option(key, vals[0] * c.get("scale", 1))
 
     def reset(self) -> Dict[str, Any]:

@@ -154,9 +154,9 @@ function segment(o, choices, current, onPick) {
 }
 
 function customInputs(o) {
-  const c = o.custom, isRange = o.type === "qrange";
+  const c = o.custom;
   const scale = c.scale || 1;
-  const cur = isRange ? [c.base + o.value[0], c.base + o.value[1]] : [o.value / scale];
+  const cur = [o.value === null ? "" : (c.base || 0) + o.value / scale];
   const inputs = cur.map(v => h("input", { type: "number", min: c.min, max: c.max, step: "any", value: v }));
   const apply = async () => {
     const r = await call("set_custom", o.key, inputs.map(i => i.value));
@@ -164,17 +164,18 @@ function customInputs(o) {
   };
   inputs.forEach(i => i.addEventListener("keydown", e => { if (e.key === "Enter") apply(); }));
   return h("span", { class: "custom" },
-    isRange ? [inputs[0], "～", inputs[1]] : inputs[0], c.unit ? h("span", { text: c.unit }) : null,
+    inputs[0], c.unit ? h("span", { text: c.unit }) : null,
     h("button", { class: "btn", onclick: apply }, "确定"));
 }
 
 function control(o) {
   if (o.type === "dir") return folderRow(o.key, false);
   let choices = o.choices.map(c => ({ ...c }));
-  if (o.type === "qrange") choices = choices.map(c => ({ ...c, small: c.help }));
+  if (o.type === "qrel") choices = choices.map(c => ({ ...c, small: c.help }));
   if (o.type === "number") choices = choices.map(c => ({ ...c, small: c.help }));
   const known = choices.some(c => JSON.stringify(c.value) === JSON.stringify(o.value));
-  const parts = [segment(o, choices, o.value, v => { vp.customOpen[o.key] = false; setOption(o.key, v); })];
+  const parts = choices.length
+    ? [segment(o, choices, o.value, v => { vp.customOpen[o.key] = false; setOption(o.key, v); })] : [];
   if (o.custom) {
     const open = vp.customOpen[o.key] || !known;
     parts.push(open ? customInputs(o)

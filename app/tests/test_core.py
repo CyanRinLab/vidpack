@@ -174,11 +174,11 @@ class TestMenu(unittest.TestCase):
     def test_bad_saved_state_falls_back(self):
         from vidpack import menu
         st = menu.load_state({"menu": {"mode": "tpu", "quality_offset": 9, "test_seconds": 5, "input": 3,
-                                       "larger": "maybe", "auto_range_rel": [7, -5]},
+                                       "larger": "maybe", "auto_lo_rel": "x"},
                               "output": {"larger": "keep"}, "skip_efficient": {"enabled": False}})
         self.assertEqual((st["mode"], st["quality_offset"], st["test_seconds"], st["input"]), ("gpu", 0, 0, ""))
         self.assertEqual((st["larger"], st["efficient"]), ("keep", "encode"))   # settings.json defaults
-        self.assertEqual(st["auto_range_rel"], [-5, 7])                         # saved pair is sorted
+        self.assertEqual((st["auto_lo_rel"], st["auto_hi_rel"]), (-5, 7))
         problems = []
         menu.options.load_state({"menu": {"mode": "tpu", "quality_offset": 9, "aq": True}}, problems)
         self.assertEqual(problems, ["编码方式：保存的值 'tpu' 无效，已恢复默认（GPU（NVIDIA NVENC））",
@@ -204,15 +204,15 @@ class TestMenu(unittest.TestCase):
         from vidpack.core.config import load_presets
         enc = {(m, c): None for m in ("gpu", "cpu") for c in ("hevc", "av1")}
         s = Session({}, load_presets(), tools=object(), encoders=enc, save=lambda p: None)
-        st = dict(s.defaults(), auto_cq=True)
+        st = dict(s.defaults(), cq_mode="auto")
         sch = json.loads(json.dumps(s.schema(st)))
         self.assertEqual([g["key"] for g in sch["groups"]], ["encode", "quality", "auto", "advanced", "predict"])
         page = sch["groups"][-1]                                   # its own page, switches visible there
         self.assertTrue(page["own_page"] and all(o["visible"] for o in page["options"]))
         auto = next(g for g in sch["groups"] if g["key"] == "auto")
-        self.assertTrue(all(o["visible"] for o in auto["options"]))
-        rng = next(o for o in auto["options"] if o["key"] == "auto_range_rel")
-        self.assertEqual(rng["choices"][0]["label"], "CQ 24～36")
+        self.assertEqual([o["key"] for o in auto["options"] if not o["visible"]], ["manual_cq", "measure_vmaf"])
+        rng = next(o for o in auto["options"] if o["key"] == "auto_lo_rel")
+        self.assertEqual(rng["choices"][0]["label"], "CQ 24")
         self.assertEqual([a["key"] for a in sch["actions"]], ["quick", "last", "test", "predict", "custom", "stats", "history"])
 
     def test_saving_keeps_other_local_keys(self):
@@ -270,23 +270,23 @@ class TestOptions(unittest.TestCase):
         q = options.BY_KEY["quality_offset"]
         self.assertEqual(options.value_text(q, st, options.context(st, presets)),
                          "基准 CQ 29，偏移 +0 → 实际 CQ 29（4:2:2 素材 28）")
-        on = dict(st, auto_cq=True)
+        on = dict(st, cq_mode="auto")
         self.assertTrue(options.value_text(q, on, options.context(on, presets)).endswith("（自动寻找时不用）"))
-        self.assertEqual([o["key"] for o in options.menu_options("auto", st)], ["auto_cq"])
-        self.assertEqual(len(options.menu_options("auto", on)), 9)           # full check on: its 3 values too
-        self.assertEqual(len(options.menu_options("auto", dict(on, full_check=False))), 6)
-        rng = options.BY_KEY["auto_range_rel"]
+        self.assertEqual([o["key"] for o in options.menu_options("auto", st)], ["cq_mode"])
+        self.assertEqual(len(options.menu_options("auto", on)), 10)          # full check on: its 3 values too
+        self.assertEqual(len(options.menu_options("auto", dict(on, full_check=False))), 7)
+        rng = options.BY_KEY["auto_lo_rel"]
         cpu = dict(on, mode="cpu")
-        self.assertEqual(options.value_text(rng, cpu, options.context(cpu, presets)), "CRF 21～33")
+        self.assertEqual(options.value_text(rng, cpu, options.context(cpu, presets)), "CRF 21")
         self.assertEqual(options.describe(st, presets), "GPU HEVC · 实际 CQ 29 · AQ 关 · 自动寻找 关")
 
     def test_quick_test_and_cli_aliases(self):
         from vidpack import cli, options
         from vidpack.core.config import load_presets
-        st = dict(options.defaults({}), aq=True, auto_cq=True, test_seconds=20)
+        st = dict(options.defaults({}), aq=True, cq_mode="auto", test_seconds=20)
         argv = options.to_argv(st, load_presets())
         self.assertNotIn("--aq", argv)
-        self.assertNotIn("--auto-cq", argv)
+        self.assertNotIn("--cq-mode", argv)
         self.assertNotIn("--target-vmaf", argv)
         p = cli.build_parser()
         self.assertEqual(cli.options_from_args(p.parse_args(["--discard-larger"])).larger, "discard")
@@ -325,7 +325,7 @@ class TestAutoCQ(unittest.TestCase):
         measure, calls = self.fake(self.FIVE)   # 最复杂 decides: p5 95 - 0.8 * (q - 24) >= 90  <=>  q <= 30
         r = bisect_search(measure, 24, 36, 93, 90)
         self.assertEqual((r.q, r.reached), (30, True))
-        self.assertEqual(calls, [30, 31])       # 30 only just passes, so 31 is next; both are measured
+        self.assertEqual(calls, [30, 33, 31])   # 31 would do, but 33 keeps every answer within 4 trials
         self.assertEqual((r.limit.kind, r.limit_q), ("最复杂", 31))
         self.assertEqual(r.best_trial.q, 30)
 
@@ -372,10 +372,11 @@ class TestAutoCQ(unittest.TestCase):
                     r = bisect_search(real, 24, 36, 93, 90)
                     self.assertEqual((r.q, r.reached), (max(best, 24), best >= 24), (best, drop, bend, calls))
                     self.assertEqual(len(calls), len(set(calls)))
+                    self.assertTrue(r.exact or drop == 3.0)     # VMAF never falls that fast from one CQ to the next
                     if 24 <= best < 36:
-                        self.assertTrue({best, best + 1} <= set(calls))      # both neighbours really measured
+                        self.assertEqual(r.exact, {best, best + 1} <= set(calls))      # both neighbours really measured
                     most = max(most, len(calls))
-        self.assertLessEqual(most, 6)
+        self.assertLessEqual(most, 4)
 
     @staticmethod
     def trial(q, mean, low, spots=()):
@@ -434,11 +435,11 @@ class TestAutoCQ(unittest.TestCase):
         measure, calls = self.fake(self.FIVE)                                  # answer: 30
         r = bisect_search(measure, 24, 36, 93, 90, window=(29, 33))
         self.assertEqual((r.q, r.limit_q), (30, 31))
-        self.assertEqual(calls, [31, 29, 30])                                  # at most 3 inside a 5-step window
+        self.assertEqual(calls, [31, 27, 30])
         measure, calls = self.fake({k: (99.0, 96.0, 0.6) for k in self.FIVE})  # answer 34: top of the window passes
         r = bisect_search(measure, 24, 36, 93, 90, window=(28, 32))
         self.assertEqual(r.q, 34)
-        self.assertEqual(calls, [30, 36, 34, 35])                              # not held back by it; 34 and 35 measured
+        self.assertEqual(calls, [30, 34, 35])                                  # not held back by it; 34 and 35 measured
         measure, calls = self.fake(dict(self.FIVE, 最复杂=(95.0, 92.0, 0.8)))  # answer 26: the whole window fails
         r = bisect_search(measure, 24, 36, 93, 90, window=(29, 33))
         self.assertEqual((r.q, r.reached, r.limit_q), (26, True, 27))
@@ -628,9 +629,9 @@ class TestAutoCQ(unittest.TestCase):
         from vidpack.core.config import load_presets
         presets = load_presets()
         st = menu.load_state({})
-        st.update(aq=True, auto_cq=True, target_mean=96.0, target_p5=91.0, auto_min_seconds=180.0, full_check=True)
+        st.update(aq=True, cq_mode="auto", target_mean=96.0, target_p5=91.0, auto_min_seconds=180.0, full_check=True)
         o = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st, presets)))
-        self.assertEqual((o.aq, o.auto_cq, o.target_mean, o.target_p5, o.auto_min_seconds, o.auto_range, o.full_check),
+        self.assertEqual((o.aq, o.auto_cq, o.target_mean, o.target_p5, o.auto_min_seconds, (o.auto_lo, o.auto_hi), o.full_check),
                          (True, True, 96.0, 91.0, 180.0, (24, 36), True))
         old = cli.options_from_args(cli.build_parser().parse_args(["--target-low", "88"]))
         self.assertEqual(old.target_p5, 88.0)          # the old flag still works
@@ -643,15 +644,15 @@ class TestAutoCQ(unittest.TestCase):
         off = cli.options_from_args(cli.build_parser().parse_args(["--no-full-check"]))
         self.assertFalse(off.full_check)
         self.assertTrue(cli.options_from_args(cli.build_parser().parse_args([])).full_check)
-        st2 = dict(default, auto_cq=True, full_check=False)
+        st2 = dict(default, cq_mode="auto", full_check=False)
         self.assertIn("--no-full-check", menu.build_argv(st2, presets))
-        st3 = dict(default, auto_cq=True, low_frame_vmaf=89.0, low_frame_share=0.5, full_check_min_seconds=120.0)
+        st3 = dict(default, cq_mode="auto", low_frame_vmaf=89.0, low_frame_share=0.5, full_check_min_seconds=120.0)
         o = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st3, presets)))
         self.assertEqual((o.full_check, o.low_frame_vmaf, o.low_frame_share, o.full_check_min_seconds),
                          (True, 89.0, 0.5, 120.0))
         st.update(mode="cpu", codec="av1")
         o = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st, presets)))
-        self.assertEqual(o.auto_range, (33, 45))        # relative range follows the preset (SVT-AV1 CRF 38)
+        self.assertEqual((o.auto_lo, o.auto_hi), (33, 45))        # relative range follows the preset (SVT-AV1 CRF 38)
         st["test_seconds"] = 20                         # quick test: preset parameters only
         o = cli.options_from_args(cli.build_parser().parse_args(menu.build_argv(st, presets)))
         self.assertEqual((o.aq, o.auto_cq), (False, False))

@@ -82,7 +82,7 @@ vidpack.cmd     → menu.py ┘                   ├→ core/pipeline.py（Batc
 1. 扫描、读信息、分类、起名。清单里已完成的跳过；已经很高效的 HEVC / AV1、宽高是奇数的直接复制。
 2. 独占创建 `<名>.partial.mp4`；已经存在就拒绝，不碰它。
 3. 完整解码原片。损坏就报错，不输出也不复制。
-4. 定 CQ：用预设，或沿用预测，或自动寻找（5 段样片试编码并测 VMAF）。HDR 一律用预设。
+4. 定 CQ：用预设，或手动指定的值（不加任何偏移），或沿用预测，或自动寻找（5 段样片试编码并测 VMAF）。HDR 不自动寻找，用预设。
 5. 完整编码，复制元数据。
 6. 成品检查：完整解码，和原片对比帧数、时长、音轨、色彩等。通过才改成正式名字；没通过的移到 `logs/failed/`，输出位置放原片。
 7. 自动寻找开着时做整片 VMAF 校验。1 秒内低分帧太多就降 1～2 档，完整重压一次，再做一次成品检查。
@@ -104,7 +104,8 @@ vidpack.cmd     → menu.py ┘                   ├→ core/pipeline.py（Batc
 | 新的编码参数组合 | `presets.json`（先问用户） |
 | 新的显卡编码器（QSV / AMF） | `core/backends.py` 加一个类，`presets.json` 加预设 |
 | 样片怎么选 | `core/quality.py` 的 `plan_segments`、`darkest_smooth` |
-| CQ 怎么搜索、什么算达标 | `core/quality.py` 的 `bisect_search`、`_next_q`、`SegResult.passes` |
+| CQ 怎么搜索、什么算达标 | `core/quality.py` 的 `bisect_search`、`_next_q`、`max_trials`、`SegResult.passes` |
+| CQ 的合法范围、超出校准范围的提示、撞限 | `core/backends.py` 的 `LEGAL_Q`；`pipeline.py` 的 `_cq_range`、`limit_hit` |
 | 整片校验和降档 | `core/quality.py` 的 `low_frame_spots`、`step_down`；`pipeline.py` 的 `_full_check`、`_reencode` |
 | 成品检查的规则 | `verify.py` 的 `header_problems`、`decoded_problems`、`check_source` |
 | 哪些流可以丢 | `settings.json` 的 `streams.drop` |
@@ -121,6 +122,7 @@ vidpack.cmd     → menu.py ┘                   ├→ core/pipeline.py（Batc
 - 写输出文件一律走 `_claim` / `_publish` / `_remove_own` 这几个函数，不要自己写改名或删除。它们保证不覆盖、不误删。
 - VMAF 按帧序号对齐，不按时间戳；可变帧率素材靠这个才不会错位。
 - 界面、日志里的大小都是 1024 进制，写 MiB / GiB。
+- 选项改名或改类型时，用 `options.py` 的 `saved_as` 接住旧版本记住的选择。
 - 改了规则就在 `docs/decisions.md` 末尾追加一条：改了什么、为什么、数据。
 
 ## 运行和测试
@@ -134,7 +136,7 @@ py -3 -m unittest discover tests
 
 Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PYTHONUTF8=1`。
 
-共 186 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
+共 214 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
 
 | 测试文件 | 覆盖什么 |
 |---|---|
@@ -144,6 +146,7 @@ Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PY
 | `test_safety.py` | 不碰原片、不覆盖文件 |
 | `test_verify.py` | 成品检查的规则 |
 | `test_material.py`、`test_chroma.py` | 手动指定素材类型；色度抽样 |
+| `test_cq_mode.py` | 手动 CQ、搜索范围、撞限、试编码次数上限 |
 | `test_ffmpeg.py`、`test_fixtures.py` | 真实 FFmpeg + 临时生成的各种怪片段 |
 
 用真实素材实测时：输出到新文件夹；前后核对原片的大小和修改时间（或 SHA-256）；片段越短越好；读 FFmpeg 输出只看摘要和错误行。

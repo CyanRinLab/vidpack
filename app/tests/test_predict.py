@@ -140,7 +140,7 @@ class TestPredict(unittest.TestCase):
         self.assertEqual(r.out_size, round(seg_bytes(34) * 5 / 20 * 300))       # samples' bit rate x duration
         r = self.run_it(exact_predict=True).results[0]
         self.assertEqual((r.quality, self.full_encodes), (33, 1))               # one step down, no second encode
-        self.assertEqual(self.encodes, [33])                 # the search is taken over: only the 校验点 is new
+        self.assertEqual(set(self.encodes), {33})            # the search is taken over: only the step down is new
         self.assertEqual(r.out_size, round(600_000 * seg_bytes(33) / seg_bytes(34)))
         self.assertNotIn(predict.LONG_NOTE, r.notes)
         modes = [(x["record_type"], x["predict_mode"], x["final_q"], x["q_source"]) for x in self.rows()]

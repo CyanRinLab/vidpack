@@ -98,7 +98,7 @@ class Ui:
         r = self._esc(q).unsafe_ask()
         return r if r == BACK else r.strip().strip('"')
 
-    def numbers(self, message: str, default: str, count: int, lo: float, hi: float):
+    def numbers(self, message: str, default: str, count: int, lo: float, hi: float, whole: bool = False):
         """Ask for `count` numbers separated by spaces, each within lo..hi. Returns a list or BACK."""
         def parse(text):
             return [float(x) for x in text.replace(",", " ").replace("～", " ").replace("~", " ").split()]
@@ -110,6 +110,8 @@ class Ui:
                 return "请输入数字" + ("，用空格分开" if count > 1 else "")
             if len(vals) != count:
                 return f"请输入 {count} 个数字"
+            if whole and any(v != int(v) for v in vals):
+                return "请输入整数"
             return True if all(lo <= v <= hi for v in vals) else f"数字要在 {lo:g}～{hi:g} 之间"
         q = self.q.text(message, default=default, validate=validate, qmark="", **self.io)
         r = self._esc(q).unsafe_ask()
@@ -174,9 +176,9 @@ class Menu:
             choices = [
                 Choice("▶ 快速开始 — 默认设置，预览后开始", value="quick"),
                 Choice(f"▶ 按上次设置开始 — {self.summary()}", value="last"),
-                Choice(f"  快速测试 — 每个文件只压前 {TEST_SECONDS} 秒，固定用预设参数", value="test"),
+                Choice(f"  快速测试 — 每个文件只压前 {TEST_SECONDS} 秒；AQ 和自动寻找不用", value="test"),
                 Choice("  预测 CQ（不压缩）— 只找出每个视频该用的 CQ，估算压完多大", value="predict"),
-                Choice("  定制 — 编码、质量、AQ、自动寻找 CQ、高级", value="custom"),
+                Choice("  定制 — 编码、质量、AQ、CQ 模式、高级", value="custom"),
                 Choice("  查看各类素材统计", value="stats"),
                 Choice("  处理记录", value="history"),
                 Choice("  退出", value="exit")]
@@ -305,12 +307,17 @@ class Menu:
         for c in options.choices_for(opt, st, ctx):
             label = c["label"] + (f" — {c['help']}" if c["help"] else "")
             choices.append(Choice(label, value=c["value"], disabled=self._disabled(opt, c["value"])))
-        if opt.get("custom"):
+        if choices and opt.get("custom"):
             choices.append(Choice("自定义……", value=CUSTOM))
         cur = st[opt["key"]]
         known = [c.value for c in choices]
-        pick = self.ui.select(title + (f"（{hint}）" if hint else ""), choices,
-                              default=cur if cur in known else (CUSTOM if opt.get("custom") else None))
+        if choices:
+            pick = self.ui.select(title + (f"（{hint}）" if hint else ""), choices,
+                                  default=cur if cur in known else (CUSTOM if opt.get("custom") else None))
+        else:                               # nothing to pick from: ask for the number right away
+            pick = CUSTOM
+            if hint:
+                print(hint + "\n")
         if pick == CUSTOM:
             pick = self._ask_custom(opt, ctx)
         if pick in (BACK, None):
@@ -319,25 +326,24 @@ class Menu:
         if opt["key"] == "mode":
             self._fix_codec()
         self.save()
+        if opt["key"] == "cq_mode" and pick == "manual":
+            self.edit(options.BY_KEY["manual_cq"])
 
     def _disabled(self, opt: Dict[str, Any], value) -> Optional[str]:
         return self.s.disabled_reason(opt["key"], value, self.state)
 
     def _ask_custom(self, opt: Dict[str, Any], ctx):
         c, st = opt["custom"], self.state
-        if opt["type"] == "qrange":
-            lo, hi = ctx["lo"], ctx["hi"]
-            msg = f"输入 {ctx['q_word']} 范围的下限和上限，例如 {ctx['base'] - 5} {ctx['base'] + 7}："
-            r = self.ui.numbers(msg, f"{lo} {hi}", 2, c["min"], c["max"])
-            return r if r == BACK else sorted([int(r[0]) - ctx["base"], int(r[1]) - ctx["base"]])
+        whole = opt["type"] == "qrel" or opt.get("int")
+        base = ctx["base"] if opt["type"] == "qrel" else 0
         scale = c.get("scale", 1)
         unit = c.get("unit", "")
-        r = self.ui.numbers(f"输入{opt['label']}（{c['min']:g}～{c['max']:g}{unit}）：",
-                            f"{st[opt['key']] / scale:g}", 1, c["min"], c["max"])
+        now = st[opt["key"]]
+        r = self.ui.numbers(f"输入{opt['label']}（{c['min']:g}～{c['max']:g}{unit}{'，整数' if whole else ''}）：",
+                            "" if now is None else f"{base + now / scale:g}", 1, c["min"], c["max"], whole)
         if r == BACK:
             return BACK
-        v = r[0] * scale
-        return int(v) if opt.get("int") else float(v)
+        return int(r[0]) - base if whole else float(r[0] * scale)
 
     def _edit_dir(self, opt: Dict[str, Any], ctx):
         Choice, key = self.ui.q.Choice, opt["key"]

@@ -29,7 +29,7 @@ ORIGIN = {
     "quick": "默认设置（快速开始）",
     "last": "上次的设置（定制里保存的）",
     "test": f"上次的设置（定制里保存的），每个文件只压前 {options.QUICK_TEST_SECONDS} 秒，"
-            "固定用预设参数：AQ 和自动寻找不用",
+            "AQ 和自动寻找不用（手动指定的 CQ 照用）",
     "custom": "定制里的当前设置",
     "predict": "画质目标、搜索范围和整片校验用定制里保存的设置；总是自动寻找",
 }
@@ -39,14 +39,14 @@ ACTIONS = [
     {"key": "quick", "label": "快速开始", "help": "默认设置，预览后开始", "start": True},
     {"key": "last", "label": "按上次设置开始", "help": "{summary}", "start": True},
     {"key": "test", "label": "快速测试",
-     "help": f"按上次设置，每个文件只压前 {options.QUICK_TEST_SECONDS} 秒，固定用预设参数", "start": True},
+     "help": f"按上次设置，每个文件只压前 {options.QUICK_TEST_SECONDS} 秒；AQ 和自动寻找不用", "start": True},
     {"key": "predict", "label": "预测 CQ（不压缩）", "help": "只找出每个视频该用的 CQ，估算压完多大", "start": True},
-    {"key": "custom", "label": "定制", "help": "编码、质量、AQ、自动寻找 CQ、高级"},
+    {"key": "custom", "label": "定制", "help": "编码、质量、AQ、CQ 模式、高级"},
     {"key": "stats", "label": "素材统计", "help": "按素材类别统计最佳 CQ 和压缩率"},
     {"key": "history", "label": "处理记录", "help": "最近处理过的文件"},
 ]
 
-Q_SOURCE = {"auto": "自动", "preset": "预设", "short": "预设，短", "hdr": "预设，HDR", "copy": "复制",
+Q_SOURCE = {"auto": "自动", "manual": "手动", "preset": "预设", "short": "预设，短", "hdr": "预设，HDR", "copy": "复制",
             "auto_not_reached": "未达标", "auto_failed": "寻找失败，预设", "predicted": "用预测结果",
             "predicted_not_reached": "用预测结果，未达标"}
 
@@ -163,7 +163,7 @@ class Session:
         if kind == "quick":
             return self.defaults()
         if kind == "predict":
-            return dict(state, predict_only=True, auto_cq=True, test_seconds=0)
+            return dict(state, predict_only=True, cq_mode="auto", test_seconds=0)
         return dict(state, test_seconds=options.QUICK_TEST_SECONDS if kind == "test" else 0)
 
     # ---------------------------------------------------------------- texts
@@ -201,7 +201,7 @@ class Session:
                     item["choices"] = [dict(c, disabled=self.disabled_reason(o["key"], c["value"], state))
                                        for c in options.choices_for(o, state, ctx)]
                 if o.get("custom"):
-                    item["custom"] = dict(o["custom"], base=ctx["base"] if o["type"] == "qrange" else None)
+                    item["custom"] = dict(o["custom"], base=ctx["base"] if o["type"] == "qrel" else None)
                 if o["type"] == "dir":
                     item["empty_label"] = options.text(o.get("empty_label", ""), dict(state, **{o["key"]: ""}), ctx)
                     item["must_exist"] = o.get("must_exist", True)
@@ -238,10 +238,13 @@ class Session:
             qdesc = (f"自动寻找 {runner.q_word}：每段 VMAF 平均 ≥ {c['target_mean']:g}，第{c['pct']:g}百分位 ≥ "
                      f"{c['target_p5']:g}，{runner.min_text()}，范围 {c['lo']}～{c['hi']}"
                      + ("，整片校验" if c["full_check"] else ""))
+        elif runner.manual_q is not None:
+            qdesc = f"手动指定 {runner.q_word} {runner.manual_q}" + ("，压完测一次 VMAF" if runner.opt.measure_vmaf else "")
         else:
             ctx = self.context(state)
             qdesc = f"基准 {ctx['q_word']} {ctx['base']}，偏移 {ctx['offset']:+d} → 实际 {ctx['q_word']} {ctx['actual']}"
-        test = f"测试模式：只压前 {state['test_seconds']} 秒（预设参数）" if state.get("test_seconds") else ""
+        test = (f"测试模式：只压前 {state['test_seconds']} 秒" + ("（预设参数）" if runner.manual_q is None else "")
+                if state.get("test_seconds") else "")
         ectx = self.context(options.effective(state))
         predict = runner.opt.predict_only
         if predict:
@@ -277,15 +280,18 @@ class Session:
         stats = h.class_stats()
         rows = [[s.class_key, s.preset, "开" if s.aq else "关", str(s.files), str(s.searched),
                  f"{s.mean_q:.1f} ± {s.std_q:.1f}" if s.mean_q is not None else "—",
+                 "、".join(f"{k} {n}" for k, n in (("上限", s.top_hits), ("下限", s.bottom_hits)) if n) or "—",
                  f"{s.mean_ratio:.0%}" if s.mean_ratio else "—"] for s in stats]
         ready = [s for s in h.class_merged() if s.searched >= MIN_CLASS_SAMPLES and s.mean_q is not None]
         suggestions = [f"{s.class_key} / {s.preset}：自动寻找过 {s.searched} 个，平均最佳 {s.mean_q:.1f}。"
-                       f"自动寻找会从 {round(s.mean_q)} 开始试；这类素材很多的话，可以考虑把预设改成 {round(s.mean_q)}"
+                       f"自动寻找会参考它选起点；这类素材很多的话，可以考虑把预设改成 {round(s.mean_q)}"
+                       + (f"。其中 {s.top_hits} 个撞上限，真正的最佳值可能更高" if s.top_hits else "")
+                       + (f"。其中 {s.bottom_hits} 个撞下限，真正的最佳值可能更低" if s.bottom_hits else "")
                        for s in ready]
         return {
             "title": "各类素材统计（来自 logs/vidpack_history.sqlite，测试运行和失败的不算）",
             "heads": ["素材类别（相机 | ISO | 分辨率 | 帧率 | 类型 | 色度）", "预设", "AQ", "文件", "已寻找",
-                      "平均最佳 CQ", "平均压缩率"],
+                      "平均最佳 CQ", "撞限", "平均压缩率"],
             "rows": rows,
             "empty": "还没有记录。压缩过视频后这里会按类别汇总。",
             "suggestions": suggestions,

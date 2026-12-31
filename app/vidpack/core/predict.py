@@ -92,7 +92,7 @@ def text_table(heads: Sequence[str], rows: Sequence[Sequence[str]]) -> List[str]
 class PredictRunner(BatchRunner):
     def __init__(self, options: JobOptions, *args, **kw):
         # Always searches; the exact way always includes the whole-file check.
-        super().__init__(replace(options, predict_only=True, auto_cq=True, test_seconds=0,
+        super().__init__(replace(options, predict_only=True, cq_mode="auto", manual_cq=None, test_seconds=0,
                                  full_check=options.full_check or options.exact_predict), *args, **kw)
 
     # ---- plan
@@ -231,6 +231,8 @@ class PredictRunner(BatchRunner):
         if self.cancel.cancelled:                  # stopped at the very end: not complete, no record
             raise KeyboardInterrupt
         res.seconds = monotonic() - t0
+        if it.q_plan == "auto" and self.limit_hit(res.quality):
+            res.notes.append(f"撞{self.limit_hit(res.quality)}")
         if it.q_plan == "auto" and not self.opt.exact_predict and not (it.pred and it.pred.exact) \
                 and self.full_check_applies(it, check or {"segments": it.pred.segments}):
             res.notes.append(LONG_NOTE)
