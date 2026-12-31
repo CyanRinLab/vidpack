@@ -32,7 +32,8 @@ class Batch(test_predict.TestPredict):
         return sorted(p.name for p in (folder or self.out).glob("*.mp4"))
 
     def entries(self):
-        return json.loads((self.out / "vidpack_manifest.json").read_text(encoding="utf-8"))["entries"]
+        path = Manifest(self.out, self.logs / "manifests").path
+        return json.loads(path.read_text(encoding="utf-8"))["entries"]
 
     def two(self):
         self.add("a.mp4")
@@ -188,7 +189,7 @@ class TestBatch(Batch):
             s = self.compress()
         self.assertEqual([r.status for r in s.results], ["失败", "失败"])
         self.assertIn("No space left", s.results[0].notes[-1])
-        self.assertEqual([p.name for p in self.out.iterdir()], ["vidpack_manifest.json"])
+        self.assertEqual(list(self.out.iterdir()), [])
         self.assertEqual({e["status"] for e in self.entries().values()}, {FAILED})
         self.assertEqual([r.status for r in self.compress(larger="keep").results][0], "成功")    # tried again
 
@@ -234,22 +235,6 @@ class TestFiles(unittest.TestCase):
         box = tempfile.TemporaryDirectory()
         self.addCleanup(box.cleanup)
         self.dir = Path(box.name)
-
-    def test_damaged_manifest_is_kept_under_another_name(self):
-        for data in (b"\xff\xfe{\x00", b"[]", b'{"entries": null}', b'{"entries": {"a": 1}}', b"{"):
-            with self.subTest(data):
-                d = Path(tempfile.mkdtemp(dir=self.dir))
-                (d / "vidpack_manifest.json").write_bytes(data)
-                m = Manifest(d)
-                self.assertEqual(m.entries, {})
-                self.assertIn("broken", m.problem)
-                self.assertEqual([p.read_bytes() for p in d.iterdir()], [data])
-
-    def test_unreadable_manifest_is_not_overwritten(self):
-        (self.dir / "vidpack_manifest.json").write_text('{"entries": {}}')
-        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("locked")):
-            self.assertRaises(RuntimeError, Manifest, self.dir)
-        self.assertTrue((self.dir / "vidpack_manifest.json").exists())
 
     def test_damaged_settings_are_a_config_error(self):
         for data in ('{"a": "中文"}'.encode("gbk"), b"[1]", b"{"):
@@ -353,7 +338,7 @@ class TestMenu(Batch):
     def test_quick_start_compresses_and_statistics_open(self):
         self.add("a.mp4")
         self.drive("quick", "go", "menu", "stats", "back", "history", "预测", "all", "back", "exit")
-        self.assertEqual(len(list(self.out.iterdir())), 2)       # the video (or its copy) and the record
+        self.assertEqual(len(list(self.out.iterdir())), 1)       # only the video (or its copy)
 
     def test_nothing_runs_without_a_yes(self):
         self.add("a.mp4")

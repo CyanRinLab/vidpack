@@ -671,9 +671,9 @@ class TestManifest(unittest.TestCase):
             out = Path(d)
             (out / "a").mkdir()
             (out / "a" / "x.mp4").write_bytes(b"1")
-            m = Manifest(out)
+            m = Manifest(out, out / "logs")
             m.record("a\\clip.mov", 100, 5, "a/x.mp4", DONE, "hevc-gpu q29")
-            m2 = Manifest(out)  # reload from disk
+            m2 = Manifest(out, out / "logs")  # reload from disk
             self.assertIsNotNone(m2.is_done("a/clip.mov", 100, 5, out))
             self.assertIsNone(m2.is_done("a/clip.mov", 101, 5, out))           # source changed
             self.assertIsNotNone(m2.is_done("a/clip.mov", 100, 5, out, "hevc-cpu q26"))
@@ -683,7 +683,7 @@ class TestManifest(unittest.TestCase):
 
     def test_discarded_counts_as_done(self):
         with tempfile.TemporaryDirectory() as d:
-            m = Manifest(Path(d))
+            m = Manifest(Path(d), Path(d) / "logs")
             m.record("b.mov", 1, 1, "b.mp4", DISCARDED_LARGER, "k")
             self.assertIsNotNone(m.is_done("b.mov", 1, 1, Path(d)))
             self.assertIn("b.mp4", list(m.reserved_outputs()))

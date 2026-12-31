@@ -53,7 +53,7 @@ class TestClipsOnCpu(test_safety.Real):
         for name, want in wanted.items():
             with self.subTest(name):
                 self.check(name, want, got[name])
-        files = {p.name for p in self.out.iterdir()} - {"vidpack_manifest.json"}
+        files = {p.name for p in self.out.iterdir()}
         self.assertEqual(files, {r.out_name for n, r in got.items() if wanted[n] != "damaged"})
         self.assertEqual(sum("成品检查：通过" in e.message for e in self.log), list(wanted.values()).count("ok"))
         self.assert_untouched()

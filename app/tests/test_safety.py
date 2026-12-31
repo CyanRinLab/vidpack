@@ -217,7 +217,7 @@ class TestDamagedOriginals(Real):
         self.protect()
         r = self.compress(**dict(dict(larger="copy"), **kw)).results[0]
         self.assertEqual((r.status, "原片损坏" in " ".join(r.notes)), ("失败", True), r.notes)
-        self.assertEqual([p.name for p in self.out.iterdir()], ["vidpack_manifest.json"])
+        self.assertEqual(list(self.out.iterdir()), [])
         self.assert_untouched()
 
     @staticmethod

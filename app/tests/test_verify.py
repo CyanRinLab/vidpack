@@ -166,7 +166,7 @@ class TestRejected(test_robust.Batch):
                 r = s.results[0]
                 self.assertEqual((r.status, r.output.suffix), ("成品检查失败", ".mov"))
                 self.assertEqual(r.output.read_bytes(), src.read_bytes())
-                self.assertEqual(len(list(self.out.iterdir())), 2)           # the copy and the record
+                self.assertEqual(len(list(self.out.iterdir())), 1)           # only the copy
                 e = self.entries()["a.mov"]
                 self.assertEqual((e["status"], e["reason"]), (CHECK_FAILED, "帧数不一致"))
                 self.assertEqual(self.rows()[-1]["status"], "成品检查失败")

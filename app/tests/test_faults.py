@@ -15,7 +15,7 @@ from vidpack.core import metadata, pipeline
 from vidpack.core.config import load_presets, load_settings
 from vidpack.core.events import CancelToken, FileProgress, LogEvent, Reporter
 from vidpack.core.history import History
-from vidpack.core.manifest import CHECK_FAILED, DONE, FAILED
+from vidpack.core.manifest import CHECK_FAILED, DONE, FAILED, Manifest
 from vidpack.core.pipeline import BatchRunner, JobOptions
 
 NEEDS_EXIFTOOL = unittest.skipUnless(test_ffmpeg.TOOLS and test_ffmpeg.TOOLS.exiftool, "needs ExifTool")
@@ -41,11 +41,11 @@ class TestFaults(test_safety.Real):
         return s
 
     def status(self, name):
-        f = self.out / "vidpack_manifest.json"
+        f = Manifest(self.out, self.root / "logs" / "manifests").path
         return json.loads(f.read_text(encoding="utf-8"))["entries"].get(name, {}).get("status") if f.exists() else None
 
     def outputs(self):
-        return sorted(p for p in self.out.iterdir() if p.name != "vidpack_manifest.json")
+        return sorted(self.out.iterdir())
 
     def record(self):
         return History(self.root / "logs").rows()[-1]

@@ -25,7 +25,7 @@ from .exiftool import ExifTool
 from .filters import FilterChain
 from .history import BOTTOM, MODE_DEFAULT, MODE_EXACT, TOP, ErrorLogSink, History, class_key, gpu_info, iso_band, read_iso, res_class
 from .identity import SEARCH_VERSION, fingerprint, settings_hash
-from .manifest import CHECK_FAILED, DISCARDED_LARGER, DONE, FAILED, Manifest
+from .manifest import CHECK_FAILED, DISCARDED_LARGER, DONE, FAILED, FOLDER as LISTS_DIR, Manifest
 from .naming import CaptureTime, capture_time, dedupe, render_name
 from .probe import MediaInfo, ProbeError, probe_file, to_float
 from .tools import NO_WINDOW, Tools, find_tools, run as run_tool, Cancelled
@@ -595,9 +595,13 @@ class BatchRunner:
         self._setup_quality(rep)
 
         files = scan(in_dir, out_dir)
-        manifest = None if opt.predict_only else Manifest(out_dir)
-        if manifest is not None and manifest.problem:
-            rep.warning(manifest.problem)
+        manifest = None if opt.predict_only else Manifest(out_dir, logs_dir(self.settings) / LISTS_DIR)
+        if manifest is not None:
+            manifest.frozen = bool(opt.test_seconds)
+            if manifest.problem:
+                rep.warning(manifest.problem)
+            elif not manifest.known and not opt.test_seconds and self._has_videos(out_dir, in_dir, files):
+                rep.warning("输出文件夹里已有视频，但没有找到压缩记录，可能会重复压缩（文件夹改过名或搬过家时会这样）")
         items: List[Item] = []
         for f in files:
             rel = str(f.relative_to(in_dir))
@@ -641,6 +645,16 @@ class BatchRunner:
             self._assign_names([it for it in todo if it.result is None], manifest, out_dir)
         return Plan(in_dir, out_dir, backend.label, self.preset_key, len(files), items, manifest)
 
+    def _has_videos(self, out_dir: Path, in_dir: Path, files: List[Path]) -> bool:
+        """Are there videos where the outputs of these files go? Those of quick tests do not count."""
+        a, _, b = self.settings.get("naming", {}).get("test_suffix", "_test{n}s").partition("{n}")
+        test = re.compile(rf"{re.escape(a)}\d+{re.escape(b)}(_\d+)?$", re.IGNORECASE)
+        for folder in {out_dir / f.parent.relative_to(in_dir) for f in files}:
+            if folder.is_dir() and any(p.suffix.lower() in VIDEO_EXTS and ".partial." not in p.name.lower()
+                                       and not test.search(p.stem) for p in folder.iterdir()):
+                return True
+        return False
+
     def _run(self, in_dir: Path, out_dir: Path, plan: Optional[Plan]) -> BatchSummary:
         opt, rep = self.opt, self.rep
         rep.info(f"输入   : {in_dir}")
@@ -682,6 +696,11 @@ class BatchRunner:
                     rep.info(f"    {n}")
             return BatchSummary([], 0, out_dir)
 
+        if not opt.test_seconds:
+            for text in manifest.prepare():
+                rep.warning(text)
+            if manifest.migrated:
+                rep.info(f"完成记录已移到 {manifest.path}，原来的文件备份在 {manifest.migrated}")
         cancelled = False
         for idx, it in enumerate(to_encode, 1):
             if self.cancel.cancelled:

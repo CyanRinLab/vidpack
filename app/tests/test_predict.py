@@ -105,7 +105,7 @@ class TestPredict(unittest.TestCase):
         p.write_bytes(content * 100_000)
         return p
 
-    def run_it(self, **opts):
+    def run_it(self, plan_only=False, **opts):
         self.encodes.clear()
         self.full_encodes = 0
         self.log.clear()
@@ -114,9 +114,9 @@ class TestPredict(unittest.TestCase):
         self.cancel = CancelToken()
         rep = Reporter(lambda e: self.log.append(getattr(e, "message", "")))
         opts = dict(dict(input_dir=self.src, output_dir=self.out), **opts)
-        runner = make_runner(JobOptions(**opts), self.settings,
-                             self.presets, tools, rep, self.cancel)
-        return runner.run()
+        self.runner = make_runner(JobOptions(**opts), self.settings,
+                                  self.presets, tools, rep, self.cancel)
+        return self.runner.plan() if plan_only else self.runner.run()
 
     def rows(self):
         return History(self.logs).rows()

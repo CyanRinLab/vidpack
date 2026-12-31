@@ -4,8 +4,8 @@
     logs/vidpack_history.csv      the same records, appended, UTF-8 with BOM for Excel
     logs/vidpack_errors.log       warnings and errors only
 
-Never committed (logs/ is in .gitignore). The resume manifest stays in the output folder:
-it answers "what is done", this answers "what happened".
+Never committed (logs/ is in .gitignore). The resume manifests (logs/manifests/, see manifest.py)
+answer "what is done", this answers "what happened".
 """
 from __future__ import annotations
 
