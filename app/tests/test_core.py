@@ -110,6 +110,11 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(classify.device_code(make_info(), SETTINGS)[0], "UNK")
         self.assertEqual(classify.device_code(make_info({"encoder": "Lavf63.16.100"}), SETTINGS)[0], "UNK")
 
+    def test_osmo_pocket_3_spellings(self):
+        # The camera itself writes "OsmoPocket3" without spaces
+        for encoder in ("DJI OsmoPocket3", "DJI Osmo Pocket 3"):
+            self.assertEqual(classify.device_code(make_info({"encoder": encoder}), SETTINGS)[0], "OP3", encoder)
+
 
 class TestSettings(unittest.TestCase):
     def test_local_file_overrides_shared(self):
