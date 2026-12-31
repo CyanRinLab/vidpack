@@ -133,7 +133,7 @@ py -3 -m unittest discover tests
 
 Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PYTHONUTF8=1`。
 
-共 161 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
+共 171 个测试。`test_ffmpeg`、`test_fixtures`、`test_faults` 会真的调用 FFmpeg，依次跑约两分钟；按文件分开同时跑约 30 秒。
 
 | 测试文件 | 覆盖什么 |
 |---|---|
@@ -142,6 +142,7 @@ Windows 上用 `py -3`，不要用 `python`。终端里中文乱码时先设 `PY
 | `test_robust.py`、`test_faults.py` | 中途停止、磁盘满、文件损坏等故障 |
 | `test_safety.py` | 不碰原片、不覆盖文件 |
 | `test_verify.py` | 成品检查的规则 |
+| `test_material.py` | 手动指定素材类型 |
 | `test_ffmpeg.py`、`test_fixtures.py` | 真实 FFmpeg + 临时生成的各种怪片段 |
 
 用真实素材实测时：输出到新文件夹；前后核对原片的大小和修改时间（或 SHA-256）；片段越短越好；读 FFmpeg 输出只看摘要和错误行。

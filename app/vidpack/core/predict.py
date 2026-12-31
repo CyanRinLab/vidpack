@@ -205,6 +205,9 @@ class PredictRunner(BatchRunner):
         rep.emit(FileStarted(idx, total, it.src, Path("预测 CQ"),
                              f"{v.get('codec_name')} {res.resolution} {info.fps:.2f}fps {cls.type}"
                              f"（{res.camera}）  {self.describe_q(it)}"))
+        if cls.manual_note:
+            rep.info(f"  {cls.manual_note}")
+            res.notes.append(cls.manual_note)
         t0 = monotonic()
         search, check = None, {}
         try:

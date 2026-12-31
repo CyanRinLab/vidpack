@@ -19,7 +19,8 @@ Data conventions (no per-option Python code):
             optionally through "default_map" (settings value -> option value) or "default_sign".
   cli       {"flag": "--x"} | {"positional": True}; "switch": True for on/off flags;
             "always": True to always write it in the equivalent command;
-            "aliases": [{"flag": "--old", "value": v}] for older flag names.
+            "aliases": [{"flag": "--old", "value": v}] for older flag names;
+            "more_choices": [...] values only the command line takes.
   types     choice   one of "choices" ([{"value", "label", "help"}])
             qoffset  integer offset to the preset quality, choices built from min..max
             number   float/int with "suggest" values and an optional "custom" entry
@@ -77,6 +78,15 @@ OPTIONS: List[Dict[str, Any]] = [
      "cli": {"flag": "--codec", "always": True},
      "cli_help": "默认 hevc；av1 需要较新的设备播放",
      "job": "codec"},
+    {"key": "force_type", "group": "encode", "label": "素材类型", "type": "choice", "default": "auto",
+     "choices": [{"value": "auto", "label": "自动", "help": "按文件里的信息识别"},
+                 {"value": "LOG", "label": "LOG", "help": "识别不了的 Log 原片，例如 DJI D-Log M"},
+                 {"value": "SDR", "label": "SDR", "help": "普通画面、调色后的成片"}],
+     "help": "对这次的所有文件生效。只改文件名后缀、统计类别和记录，不改画面，也不改色彩信息。"
+             "已完成的文件不会因为改了它而重压或改名。",
+     "cli": {"flag": "--type", "more_choices": ["HDR", "HLG", "DV"]},
+     "cli_help": "素材类型：auto = 自动识别（默认），LOG / SDR 等 = 手动指定所有文件（只改文件名、统计和记录）",
+     "job": "force_type"},
 
     # ---------------------------------------------------------------- 质量
     {"key": "quality_offset", "group": "quality", "label": "质量", "type": "qoffset", "default": 0,
@@ -532,7 +542,8 @@ def add_arguments(ap) -> None:
             if cli.get("off_flag"):
                 ap.add_argument(cli["off_flag"], dest=o["key"], action="store_false", help=f"关掉 {cli['flag']}")
         elif t == "choice":
-            ap.add_argument(*flags, choices=[str(c["value"]) for c in o["choices"]], default=_cli_default(o), **kw)
+            ap.add_argument(*flags, choices=[str(c["value"]) for c in o["choices"]] + cli.get("more_choices", []),
+                            default=_cli_default(o), **kw)
         elif t == "qoffset" or (t == "number" and o.get("int")):
             ap.add_argument(*flags, type=int, default=_cli_default(o), **kw)
         elif t == "number":

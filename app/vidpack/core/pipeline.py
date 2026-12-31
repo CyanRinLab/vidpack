@@ -49,7 +49,7 @@ class JobOptions:
     larger: Optional[str] = None          # output not smaller: copy (the source) | keep | discard; None = settings
     efficient: Optional[str] = None       # source already efficient HEVC/AV1: copy | encode; None = settings
     redo_changed: bool = False
-    force_type: Optional[str] = None
+    force_type: Optional[str] = None      # label for every file: None / auto = as detected, LOG, SDR ...
     dry_run: bool = False
     aq: bool = False                      # GPU: spatial+temporal AQ; CPU: stronger AQ. Off in test mode.
     auto_cq: bool = False                 # search the CQ per video. Off in test mode.
@@ -401,7 +401,7 @@ class BatchRunner:
         if w % 2 or h % 2:
             it.odd = f"宽高是奇数（{w}x{h}），压缩会改变画面尺寸"
         it.q_plan = quality_plan(bool(it.copy_reason and not self.opt.test_seconds), self.auto_on,
-                                 cls.type, cls.base, info.duration, c["min_seconds"])
+                                 cls.auto_type, cls.base, info.duration, c["min_seconds"])
         if it.q_plan == "auto":
             if self._chosen_qs is None:
                 try:
@@ -1161,6 +1161,9 @@ class BatchRunner:
                          hdr_type=it.cls.type, in_size=it.stat.st_size, encoder="直接复制",
                          q_note=q_note)
         rep.emit(FileStarted(idx, total, it.src, out_path, f"{it.copy_reason} → 直接复制原片，不重压"))
+        if it.cls.manual_note:
+            rep.info(f"  {it.cls.manual_note}")
+            res.notes.append(it.cls.manual_note)
         self._open_source(it)
         it.decoded = self._check_source(it)
         t0 = monotonic()
@@ -1524,7 +1527,8 @@ class BatchRunner:
         rec = dict(
             source=it.rel, output=res.out_name, camera=cls.device_name or cls.device_code, iso=it.iso,
             iso_band=iso_band(it.iso), width=w, height=h, res_class=res_class(w, h), fps=round(info.fps, 3),
-            duration_s=round(info.duration, 3), hdr_type=cls.type, src_codec=v.get("codec_name"),
+            duration_s=round(info.duration, 3), hdr_type=cls.type, type_source="手动" if cls.manual else "自动",
+            auto_type=cls.auto_type, src_codec=v.get("codec_name"),
             bit_depth=cls.bit_depth, chroma=cls.chroma, src_kbps=info.bit_rate // 1000 if info.bit_rate else None,
             src_bytes=it.stat.st_size, src_bpp=round(it.bpp, 4) if it.bpp is not None else None,
             encoder="copy" if it.q_plan == "copy" else backends._encoder_of(self.v_template), preset=self.preset_key,

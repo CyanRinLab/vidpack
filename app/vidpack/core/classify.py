@@ -20,6 +20,9 @@ class Classification:
     chroma: str
     bit_depth: int
     notes: List[str] = field(default_factory=list)
+    auto_type: str = ""         # what was detected (type_rules included); differs from type only when set by hand
+    manual: bool = False        # type was chosen by hand: a label, it decides nothing about the encode
+    manual_note: str = ""       # also in notes
 
 
 def device_string(info: MediaInfo) -> str:
@@ -113,7 +116,7 @@ def classify(info: MediaInfo, settings: Dict, rel_path: str = "", force_type: Op
             typ = "LOG"
             notes.append(f"识别为 Log 素材（{why}）")
 
-    forced = force_type or _forced_type(rel_path, settings)
+    forced = _forced_type(rel_path, settings)
     if forced:
         if forced not in TYPES:
             notes.append(f"忽略未知类型 {forced}")
@@ -121,5 +124,15 @@ def classify(info: MediaInfo, settings: Dict, rel_path: str = "", force_type: Op
             notes.append(f"类型按规则指定为 {forced}（检测结果 {typ}）")
             typ = forced
 
+    auto_type, manual, manual_note = typ, bool(force_type) and force_type != "auto", ""
+    if manual:
+        if force_type not in TYPES:
+            raise ValueError(f"素材类型只能是 auto / {' / '.join(TYPES)}，现在是 {force_type}")
+        typ = force_type
+        if typ != auto_type:
+            manual_note = f"手动指定 {typ}，自动识别为 {auto_type}"
+            notes.append(manual_note)
+
     code, name = device_code(info, settings)
-    return Classification(typ, base, code, name, info.chroma, info.bit_depth, notes)
+    return Classification(typ, base, code, name, info.chroma, info.bit_depth, notes,
+                          auto_type, manual, manual_note)

@@ -62,8 +62,6 @@ def build_parser() -> argparse.ArgumentParser:
         prog="vidpack",
         description="批量压缩视频用于长期归档（HEVC/AV1 10-bit，保留 HDR 和元数据，原文件不动）。")
     options.add_arguments(ap)        # every user-facing option, from vidpack/options.py
-    ap.add_argument("--type", dest="force_type", choices=["SDR", "HDR", "HLG", "DV", "LOG"],
-                    help="强制指定所有文件的类型（用于识别不了的 Log 素材等）")
     ap.add_argument("--dry-run", action="store_true", help="只显示文件名计划，不压缩")
     ap.add_argument("--check", action="store_true", help="显示找到的工具和 GPU 编码器是否可用，然后退出")
     ap.add_argument("--settings", type=Path,
@@ -80,7 +78,7 @@ def options_from_args(args: argparse.Namespace) -> JobOptions:
         kw = options.job_kwargs(args)
     except ValueError as e:
         raise SystemExit(str(e))
-    return JobOptions(**kw, force_type=args.force_type, dry_run=args.dry_run)
+    return JobOptions(**kw, dry_run=args.dry_run)
 
 
 def parse_range(text):
