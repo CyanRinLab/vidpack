@@ -45,6 +45,7 @@
     {"match": "EOS R6 Mark II", "code": "R62"},
     {"match": "Osmo Nano", "code": "OSN"},
     {"match": "Osmo Pocket 3", "code": "OP3"},
+    {"match": "OsmoPocket3", "code": "OP3"},
     {"match": "Osmo Action", "code": "OSA"}
   ],
 
